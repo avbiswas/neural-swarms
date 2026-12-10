@@ -65,6 +65,12 @@ The harness adds the paths to the end of every prompt: the agent's own folder,
 its teammates' folders and the shared folders. So name a shared folder in a prompt
 ("write the outline to the shared `story` folder") and leave the paths out.
 
+Every agent also gets a `send_message` tool, and the harness tells it how to use
+it: to wait for a teammate it ends its turn and is woken when a message arrives.
+So a prompt can say who to tell or ask ("message `editor` when the outline is
+ready, with the culprit and the file name"), instead of telling it to check
+folders.
+
 ## Budgets
 
 - A short task is 50k-200k tokens per agent; real coding work is 300k-1M.

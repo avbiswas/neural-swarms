@@ -5,20 +5,25 @@ it. Two parts:
 
   agents  who is in the swarm: how to start each one, its model, its budget
           and what it is told
-  swarm   how they connect: for now, folders they all share
-          (teams and who talks to whom come later)
+  swarm   how they connect: folders they all share. Every agent can also
+          message every other one (send_message); who may talk to whom
+          comes later
 """
 
 from pathlib import Path
 from typing import Annotated
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Name = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]  # also a folder name
 
 
-class AgentConfig(BaseModel):
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # a typo is an error, never silently ignored
+
+
+class AgentConfig(Strict):
     id: Name
     command: list[str] = Field(min_length=1)  # starts an ACP agent: [neuralcode, --acp]
     model: str
@@ -33,11 +38,11 @@ class AgentConfig(BaseModel):
         return self
 
 
-class SwarmSettings(BaseModel):
+class SwarmSettings(Strict):
     shared: list[Name] = []  # folders every agent can read and write: runs/<id>/shared/<name>/
 
 
-class SwarmConfig(BaseModel):
+class SwarmConfig(Strict):
     name: str
     goal: str  # the problem, in the user's words
     agents: list[AgentConfig] = Field(min_length=2)  # a swarm is more than one agent

@@ -15,6 +15,10 @@ network, writes only in the repo), and child processes inherit a sandbox. So
 `launch` only drops a request in control/requests/, and the supervisor - which
 you started, outside any sandbox - starts the harness for it.
 
+Agents talk with one tool, send_message (mailbox.py). To wait, an agent ends
+its turn; the PostOffice below wakes it with a new prompt when mail arrives.
+The run ends when nobody is working and no mail is left.
+
 Everything a run does lands in runs/<id>/events.db. The harness is the only
 writer; every view (watch now, tmux and the web later) just reads it.
 
@@ -51,6 +55,10 @@ def open_db(run_id):
     db.execute("pragma journal_mode=wal")  # readers never block the writer
     db.execute("""create table if not exists events (
         id integer primary key, ts real, agent text, type text, data text)""")
+    # Every message, once: (sender, client_id) is unique, so a file read twice isn't sent twice.
+    db.execute("""create table if not exists messages (
+        id integer primary key, ts real, sender text, recipient text, client_id text,
+        text text, expect_reply integer, in_reply_to integer, unique (sender, client_id))""")
     return db
 
 
@@ -114,7 +122,12 @@ def where_things_are(config, run, me):
     if config.swarm.shared:
         lines += ["", "Shared folders - every agent can read and write them:"]
         lines += [f"- {run / 'shared' / name}/" for name in config.swarm.shared]
-    lines += ["", "Everyone started when you did, so a teammate's file may not exist yet."]
+    lines += ["", "Everyone started when you did, so a teammate's file may not exist yet.",
+              "", "## Talking to teammates", "",
+              "Use the send_message tool. To wait for a teammate, END YOUR TURN: you'll be woken when a",
+              "message arrives, in this same conversation. Don't poll, sleep or keep checking folders.",
+              "When you need an answer, send with expect_reply=true. When you answer a message, set",
+              "in_reply_to to its number. Say what you decided, why, and which file to read."]
     return "\n".join(lines)
 
 
@@ -159,28 +172,75 @@ def up(port=8642):
 
 # ---------------------------------------------------------------- the harness
 
-class Agent:
-    """One ACP agent over stdio: JSON-RPC, one message per line, both directions."""
+MAX_TURNS = 20  # turns per agent: the first one, then every wake-up
+TURN_TIMEOUT = 15 * 60  # seconds
+MAX_SENDS = 10  # messages per turn
 
-    def __init__(self, spec, run, db):
-        self.spec, self.id, self.db = spec, spec["id"], db
+
+def agent_env():
+    """Our environment minus our own virtualenv: an agent's `python` is the user's, not the harness's."""
+    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT")}
+    ours = str(ROOT / ".venv")
+    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if not p.startswith(ours))
+    return env
+
+
+class Agent:
+    """One ACP agent over stdio: JSON-RPC, one message per line, both directions.
+
+    A session stays open for the whole run. Each prompt is one turn; between
+    turns the agent is idle, and a message wakes it with a new prompt in the
+    same session, so it remembers everything.
+    """
+
+    def __init__(self, spec, run, db, team):
+        self.spec, self.id, self.db, self.team = spec, spec["id"], db, team
+        self.status = run / "status.json"  # who is busy: the PostOffice writes it, mailbox.py reads it
         self.cwd = run / "agents" / self.id
         self.cwd.mkdir(parents=True, exist_ok=True)
+        self.outbox = self.cwd / ".outbox"  # send_message writes here; only the harness reads it
         (run / "logs").mkdir(exist_ok=True)
         self.stderr = open(run / "logs" / f"{self.id}.stderr", "w")  # noqa: SIM115 - the agent's own complaints
         self.pending = {}  # request id -> future
         self.next_id = 0
         self.line = ""  # text that hasn't reached a newline yet
+        self.tokens = 0
+        # the post office's view of it
+        self.state = "starting"  # -> idle <-> busy, and finally done or failed
+        self.inbox = []  # delivered, not yet shown to the agent
+        self.turns = 0
+        self.handling = []  # requests (expect_reply) shown to it in this turn
+        self.sends = 0  # messages sent in this turn
 
-    async def start(self):
+    async def open(self):
         command = [arg.replace("{model}", self.spec["model"]) for arg in self.spec["command"]]
         self.proc = await asyncio.create_subprocess_exec(
             *command, cwd=self.cwd,
-            env={**os.environ, "MODEL": self.spec["model"]},
+            env={**agent_env(), "MODEL": self.spec["model"]},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
             limit=16 * 1024 * 1024,  # one JSON message per line, and tool output can be big
         )
         self.reader = asyncio.create_task(self.read())
+        await self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        mailbox = {"name": "swarm", "command": sys.executable, "env": [], "args": [
+            str(ROOT / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
+            "--status", str(self.status)]}
+        session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": [mailbox]})
+        self.session = session["sessionId"]
+
+    async def prompt(self, text):
+        result = await self.request("session/prompt", {
+            "sessionId": self.session, "prompt": [{"type": "text", "text": text}]})
+        self.flush()
+        return result
+
+    async def close(self):
+        if getattr(self, "proc", None) and self.proc.returncode is None:
+            self.proc.stdin.close()
+            try:
+                await asyncio.wait_for(self.proc.wait(), 5)
+            except TimeoutError:
+                self.proc.kill()
 
     def send(self, message):
         self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
@@ -232,6 +292,8 @@ class Agent:
                 output=str(update.get("rawOutput") or "")[:2000])
         elif kind == "usage_update":
             meta = update.get("_meta", {}).get("neuralcode", {})
+            session = meta.get("session_usage") or {}
+            self.tokens = (session.get("prompt_tokens") or 0) + (session.get("completion_tokens") or 0) or self.tokens
             log(self.db, self.id, "usage", used=update.get("used"), session=meta.get("session_usage"))
 
     def flush(self):
@@ -239,30 +301,219 @@ class Agent:
             log(self.db, self.id, "text", text=self.line)
         self.line = ""
 
-    async def run(self):
-        log(self.db, self.id, "agent_start", model=self.spec["model"], command=self.spec["command"])
+
+class PostOffice:
+    """Delivers messages and wakes agents. The only thing that decides who runs next.
+
+    An agent sends by writing a file into its own outbox (mailbox.py). We pick
+    it up, record it, and put it in the recipient's inbox. An idle agent with
+    mail gets one prompt holding all of it. A busy one gets it when its turn
+    ends. When nobody is busy and no mail is left, the swarm is done.
+
+    A message sent with expect_reply is a request: the sender is owed exactly
+    one answer - the reply, a receipt ("ended its turn without replying"),
+    or a failure. Those answers never ask for anything back, so they can't loop.
+    """
+
+    def __init__(self, run, swarm, db):
+        self.db = db
+        team = [spec["id"] for spec in swarm["agents"]]
+        self.agents = {spec["id"]: Agent(spec, run, db, team) for spec in swarm["agents"]}
+        self.requests = {}  # message id -> (from, to): answers still owed
+        self.changed = asyncio.Event()
+        self.turns = set()  # running turn tasks
+
+    # ---- mail in
+
+    def collect(self, agent):
+        """Read everything in one agent's outbox, oldest first."""
+        for path in sorted(agent.outbox.glob("*.json"), key=lambda p: p.stat().st_mtime):
+            try:
+                envelope = json.loads(path.read_text())
+            except (OSError, ValueError):
+                log(self.db, agent.id, "message_rejected", reason="unreadable", file=path.name)
+            else:
+                self.accept(agent, envelope)
+            path.unlink(missing_ok=True)  # recorded first, then removed
+
+    def accept(self, sender, envelope):
+        to = envelope.get("to")
+        reason = (
+            "no such teammate" if to not in self.agents else
+            "can't message yourself" if to == sender.id else
+            "empty" if not str(envelope.get("text") or "").strip() else
+            f"more than {MAX_SENDS} messages in one turn" if sender.sends >= MAX_SENDS else None)
+        if reason:
+            log(self.db, sender.id, "message_rejected", to=to, reason=reason)
+            return
         try:
-            await self.start()
-            await self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-            session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": []})
-            result = await self.request("session/prompt", {
-                "sessionId": session["sessionId"],
-                "prompt": [{"type": "text", "text": self.spec["prompt"]}],
-            })
-            self.flush()
-            usage = result.get("usage") or {}
-            log(self.db, self.id, "agent_done", stop=result.get("stopReason"),
-                tokens=usage.get("totalTokens"))
+            cur = self.db.execute(
+                "insert into messages (ts, sender, recipient, client_id, text, expect_reply, in_reply_to)"
+                " values (?, ?, ?, ?, ?, ?, ?)",
+                (time.time(), sender.id, to, envelope.get("id"), envelope["text"],
+                 bool(envelope.get("expect_reply")), envelope.get("in_reply_to")))
+        except sqlite3.IntegrityError:
+            return  # seen it already
+        sender.sends += 1
+        message = {"id": cur.lastrowid, "from": sender.id, "to": to, "text": envelope["text"],
+                   "expect_reply": bool(envelope.get("expect_reply")), "kind": "message",
+                   "in_reply_to": self.answers(sender.id, to, envelope.get("in_reply_to"))}
+        # Don't wake them: only for a note nobody has to act on. A request, or a
+        # reply to someone waiting, always wakes.
+        message["wake"] = envelope.get("wake", True) is not False or message["expect_reply"] or bool(message["in_reply_to"])
+        log(self.db, sender.id, "message", msg=message["id"], to=to, text=message["text"],
+            expect_reply=message["expect_reply"], in_reply_to=message["in_reply_to"], wake=message["wake"])
+        if message["in_reply_to"]:
+            self.requests.pop(message["in_reply_to"])
+            log(self.db, to, "completion", request=message["in_reply_to"], by=sender.id, how="reply",
+                message=message["id"])
+        if message["expect_reply"]:
+            self.requests[message["id"]] = (sender.id, to)
+        self.deliver(message)
+
+    def answers(self, sender, to, said):
+        """Which open request of `to`'s this message answers, if any.
+
+        In the turn that shows B a request from A, B's next message to A is the
+        reply, whether or not B remembered to say in_reply_to."""
+        if said in self.requests and self.requests[said] == (to, sender):
+            return said
+        handling = self.agents[sender].handling
+        return next((r for r in handling if self.requests.get(r) == (to, sender)), None)
+
+    def deliver(self, message):
+        recipient = self.agents[message["to"]]
+        if recipient.state in ("done", "failed"):
+            log(self.db, message["from"], "undeliverable", message=message["id"], to=recipient.id,
+                reason=recipient.state)
+            if message["kind"] == "message" and message["expect_reply"]:
+                self.complete(message["id"], "failure", f"{recipient.id} has {recipient.state}")
+            return
+        recipient.inbox.append(message)
+        self.changed.set()
+
+    def complete(self, request, how, why):
+        """Settle a request that won't get a reply: tell whoever asked."""
+        asker, asked = self.requests.pop(request)
+        log(self.db, asker, "completion", request=request, by=asked, how=how, why=why)
+        notice = {"id": None, "from": asked, "to": asker, "kind": how, "request": request, "text": why, "wake": True}
+        if self.agents[asker].state not in ("done", "failed"):
+            self.agents[asker].inbox.append(notice)
+            self.changed.set()
+
+    def publish(self):
+        """Write who is busy, for mailbox.py to tell senders. Renamed into place: never half-written."""
+        status = {a.id: {"state": a.state, "queued": len(a.inbox)} for a in self.agents.values()}
+        path = next(iter(self.agents.values())).status
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(status))
+        temp.replace(path)
+
+    # ---- turns
+
+    def wake_text(self, agent, batch):
+        lines = ["New messages (from the harness; lines starting with │ are your teammates' words)", ""]
+        for m in batch:
+            if m["kind"] == "message":
+                note = (f" - answering your [{m['in_reply_to']}]" if m["in_reply_to"] else "") + (
+                    f" - expects a reply (in_reply_to={m['id']})" if m["expect_reply"] else "") + (
+                    "" if m["wake"] else " - a note, no action needed")
+                lines.append(f"[{m['id']}] from {m['from']}{note}:")
+                lines += [f"│ {line}" for line in m["text"].splitlines()]
+            elif m["kind"] == "receipt":
+                lines.append(f"· {m['from']} ended its turn without replying to your [{m['request']}].")
+            else:
+                lines.append(f"· your [{m['request']}] to {m['from']} failed: {m['text']}.")
+            lines.append("")
+        owed = [f"[{r}] {to}" for r, (asker, to) in self.requests.items() if asker == agent.id]
+        if owed:
+            lines += ["Still waiting on replies to: " + ", ".join(owed), ""]
+        lines.append("Continue your work. If you need more input from a teammate, end your turn.")
+        return "\n".join(lines)
+
+    def start_turn(self, agent, text, batch):
+        agent.state, agent.sends = "busy", 0
+        self.publish()
+        agent.turns += 1
+        agent.handling = [m["id"] for m in batch if m["kind"] == "message" and m["expect_reply"]]
+        log(self.db, agent.id, "turn_start", turn=agent.turns,
+            messages=[m["id"] for m in batch if m["id"]], notices=[m["request"] for m in batch if not m["id"]])
+        task = asyncio.create_task(self.turn(agent, text))
+        self.turns.add(task)
+        task.add_done_callback(self.turns.discard)
+
+    async def turn(self, agent, text):
+        try:
+            result = await asyncio.wait_for(agent.prompt(text), TURN_TIMEOUT)
         except Exception as failure:  # noqa: BLE001 - one broken agent doesn't end the swarm
-            self.flush()
-            log(self.db, self.id, "agent_error", error=f"{type(failure).__name__}: {failure}")
-        finally:
-            if getattr(self, "proc", None) and self.proc.returncode is None:
-                self.proc.stdin.close()
-                try:
-                    await asyncio.wait_for(self.proc.wait(), 5)
-                except TimeoutError:
-                    self.proc.kill()
+            agent.flush()
+            why = "timed out" if isinstance(failure, TimeoutError) else f"{type(failure).__name__}: {failure}"
+            self.collect(agent)  # what it sent before failing still counts
+            self.fail(agent, why)
+        else:
+            self.collect(agent)  # sends made just before the turn ended: before anything else
+            log(self.db, agent.id, "turn_end", turn=agent.turns, stop=result.get("stopReason"), tokens=agent.tokens)
+            for request in agent.handling:
+                if request in self.requests:
+                    self.complete(request, "receipt", f"{agent.id} ended its turn without replying")
+            agent.state = "idle"
+        agent.handling = []
+        self.changed.set()
+
+    def fail(self, agent, why):
+        agent.state = "failed"
+        log(self.db, agent.id, "agent_error", error=why)
+        for request, (_, asked) in list(self.requests.items()):
+            if asked == agent.id:
+                self.complete(request, "failure", f"{agent.id} failed ({why})")
+        agent.inbox.clear()
+
+    # ---- the whole run
+
+    async def run(self):
+        async def open_one(agent):
+            log(self.db, agent.id, "agent_start", model=agent.spec["model"], command=agent.spec["command"])
+            try:
+                await agent.open()
+            except Exception as failure:  # noqa: BLE001
+                self.fail(agent, f"{type(failure).__name__}: {failure}")
+            else:
+                self.start_turn(agent, agent.spec["prompt"], [])
+
+        await asyncio.gather(*(open_one(a) for a in self.agents.values()))
+        while True:
+            for agent in self.agents.values():
+                self.collect(agent)
+            for agent in self.agents.values():
+                if agent.state == "idle" and any(m["wake"] for m in agent.inbox):
+                    if agent.turns >= MAX_TURNS:
+                        self.fail(agent, f"reached {MAX_TURNS} turns")
+                        continue
+                    batch, agent.inbox = agent.inbox, []
+                    self.start_turn(agent, self.wake_text(agent, batch), batch)
+            busy = any(a.state in ("starting", "busy") for a in self.agents.values())
+            mail = any(m["wake"] for a in self.agents.values() if a.state == "idle" for m in a.inbox)
+            if not busy and not mail and not any(any(a.outbox.glob("*.json")) for a in self.agents.values()):
+                return  # quiescent: nobody working, nothing to deliver
+            self.publish()
+            self.changed.clear()
+            try:
+                await asyncio.wait_for(self.changed.wait(), 0.5)  # a turn ended, or check outboxes again
+            except TimeoutError:
+                pass
+
+    async def close(self):
+        for agent in self.agents.values():
+            if agent.inbox:
+                log(self.db, agent.id, "unread", messages=[m["id"] for m in agent.inbox if m["id"]])
+        for task in self.turns:
+            task.cancel()
+        for agent in self.agents.values():
+            if agent.state != "failed":
+                agent.state = "done"
+                log(self.db, agent.id, "agent_done", stop="quiescent", turns=agent.turns, tokens=agent.tokens)
+            await agent.close()
+        self.publish()
 
 
 async def run_swarm(run_id):
@@ -273,17 +524,19 @@ async def run_swarm(run_id):
     log(db, None, "run_start", name=swarm["name"], goal=swarm["goal"],
         agents=[a["id"] for a in swarm["agents"]])
 
-    agents = [Agent(spec, run, db) for spec in swarm["agents"]]
-    tasks = [asyncio.create_task(agent.run()) for agent in agents]
-    loop = asyncio.get_running_loop()
-    loop.add_signal_handler(signal.SIGTERM, lambda: [t.cancel() for t in tasks])
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    stopped = any(isinstance(r, asyncio.CancelledError) for r in results)
-    for agent in agents:  # anything still alive after a stop
+    office = PostOffice(run, swarm, db)
+    main = asyncio.create_task(office.run())
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main.cancel)
+    stopped = False
+    try:
+        await main
+    except asyncio.CancelledError:
+        stopped = True
+    await office.close()
+    for agent in office.agents.values():  # anything still alive after a stop
         if getattr(agent, "proc", None) and agent.proc.returncode is None:
             agent.proc.kill()
-    log(db, None, "run_done", stopped=stopped)
+    log(db, None, "run_done", stopped=stopped, outcome="stopped" if stopped else "quiescent")
 
 
 # ---------------------------------------------------------------- views
@@ -347,12 +600,25 @@ def describe(type_, data):
         return f"\033[31m✗ {data['output'].splitlines()[0] if data['output'] else 'failed'}\033[0m"
     if type_ == "permission":
         return f"\033[33m? {data['title']} → {data['decision']}\033[0m"
+    if type_ == "message":
+        to = f"→ {data['to']}" + (f" (re [{data['in_reply_to']}])" if data.get("in_reply_to") else "")
+        ask = " · expects a reply" if data.get("expect_reply") else "" if data.get("wake", True) else " · note (no wake)"
+        return f"\033[1;36m✉ [{data['msg']}] {to}{ask}\033[0m\n" + "\n".join("  │ " + t for t in data["text"].splitlines())
+    if type_ == "message_rejected":
+        return f"\033[31m✉ rejected (to {data.get('to')}): {data['reason']}\033[0m"
+    if type_ == "completion" and data["how"] != "reply":
+        return f"\033[33m· [{data['request']}] {data['how']}: {data['why']}\033[0m"
+    if type_ == "turn_start" and data["turn"] > 1:
+        woke = ", ".join(f"[{m}]" for m in data["messages"]) or "a notice"
+        return f"\033[1m⏰ woken by {woke} (turn {data['turn']})\033[0m"
+    if type_ == "turn_end":
+        return f"\033[2m… ended turn {data['turn']} · {data['tokens'] or 0:,} tokens · sleeping\033[0m"
     if type_ == "agent_done":
-        return f"\033[1mdone ({data['stop']}) · {data['tokens'] or 0:,} tokens\033[0m"
+        return f"\033[1mdone ({data['stop']}) · {data.get('turns', 1)} turns · {data['tokens'] or 0:,} tokens\033[0m"
     if type_ == "agent_error":
         return f"\033[31merror: {data['error']}\033[0m"
     if type_ == "run_done":
-        return "stopped" if data["stopped"] else "all agents finished"
+        return "stopped" if data["stopped"] else "quiescent: nobody working, no mail left"
     return None
 
 

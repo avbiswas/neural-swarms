@@ -254,3 +254,21 @@ a { color: inherit; text-decoration: none; cursor: pointer; }
 .md td, .md th { border: 1px solid var(--line); padding: 3px 10px; text-align: left; vertical-align: top; }
 .md th { color: var(--exec); font-weight: 600; }
 
+/* messages and sleep (stage 5) */
+.state.sleeping { color: var(--muted); }
+.state.sleeping::before { background: transparent; border: 1px solid var(--muted); }
+.tl-sleep { fill: var(--paper); fill-opacity: .035; stroke: none; }
+.tl-zz { fill: var(--faint); font: 500 9px var(--mono); text-anchor: middle; letter-spacing: 1px; }
+.msg { fill: none; stroke-width: 2; stroke-opacity: .95; }
+.msg.reply { stroke-dasharray: 6 2; }
+.env { stroke: var(--ink); stroke-width: .8; cursor: help; }
+.lg-msg { fill: none; stroke: var(--paper); stroke-width: 1.6; }
+.tl-legend .zz { width: 16px; height: 9px; background: rgba(233, 228, 218, .08); border: 1px dashed var(--faint); }
+.t-note.msg { color: var(--paper); }
+.t-note.msg.in { border-left: 2px solid var(--code); padding-left: 8px; }
+.t-note.sleep { color: var(--faint); font-style: italic; }
+blockquote.mail { margin: 6px 0 2px; padding: 4px 0 4px 12px; border-left: 2px solid var(--line); color: var(--paper);
+  white-space: pre-wrap; font-family: var(--mono); font-size: 12.5px; }
+.mail-in { margin-top: 6px; }
+.faded .arc { stroke-opacity: .16; stroke-width: 1; }
+.faded circle { opacity: .25; }

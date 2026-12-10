@@ -1,0 +1,124 @@
+"""The one tool every agent gets: send_message. A tiny MCP server over stdio.
+
+The harness hands this to each agent when it opens a session (ACP's
+session/new mcpServers), with the agent's own outbox and the team list fixed
+on the command line, so a caller can't pick where a message comes from or
+where it is written:
+
+  python mailbox.py --me editor --outbox runs/<id>/agents/editor/.outbox --team editor,plot,dialogue \
+                    --status runs/<id>/status.json
+
+A call writes one JSON file into the outbox (written, then renamed, so the
+harness never sees half a message) and returns. The harness picks it up,
+records it, and delivers it - waking the recipient if it is idle. Nothing
+here blocks: to wait for an answer, the agent ends its turn.
+
+Standard library only: MCP over stdio is JSON-RPC, one message per line.
+"""
+
+import argparse
+import json
+import sys
+import uuid
+from pathlib import Path
+
+MAX_BYTES = 4000  # one message; put anything longer in a file and send the path
+
+DESCRIPTION = """Send a message to a teammate (by id). It is delivered after your call returns; if they are idle it wakes them.
+
+- To wait for an answer, END YOUR TURN. You will be woken when a message arrives. Never poll or sleep.
+- expect_reply=true when you need an answer: you are then guaranteed to hear back - their reply, or a note that they ended their turn without replying, or that they failed.
+- To answer a message, set in_reply_to to its number, e.g. 42 for [42].
+- Say what you decided, why, and which file to read. Not just "done".
+- Don't send acknowledgements, thanks or "I'm done" announcements: every message wakes someone up.
+- wake=false for a note nobody has to act on now: they read it the next time they wake. (A reply to
+  someone waiting on you always wakes them.)"""
+
+
+def tool(team, me):
+    return {
+        "name": "send_message",
+        "description": DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string", "enum": [t for t in team if t != me], "description": "teammate id"},
+                "text": {"type": "string", "description": f"the message, at most {MAX_BYTES} bytes"},
+                "expect_reply": {"type": "boolean", "default": False},
+                "in_reply_to": {"type": "integer", "description": "the number of the message you are answering"},
+                "wake": {"type": "boolean", "default": True, "description": "false: don't wake them for this"},
+            },
+            "required": ["to", "text"],
+        },
+    }
+
+
+def send(args, call):
+    """One send_message call -> one file in the outbox. Returns (text, is_error)."""
+    to, text = call.get("to"), call.get("text") or ""
+    if to == args.me:
+        return "You can't message yourself.", True
+    if to not in args.team:
+        return f"No teammate called {to!r}. Your teammates: {', '.join(t for t in args.team if t != args.me)}.", True
+    if not text.strip():
+        return "The message is empty.", True
+    if len(text.encode()) > MAX_BYTES:
+        return f"Too long ({len(text.encode())} bytes, limit {MAX_BYTES}). Write it to a file and send the path.", True
+
+    envelope = {"id": uuid.uuid4().hex, "to": to, "text": text,
+                "expect_reply": bool(call.get("expect_reply")), "in_reply_to": call.get("in_reply_to"),
+                "wake": call.get("wake", True) is not False}
+    args.outbox.mkdir(parents=True, exist_ok=True)
+    temp = args.outbox / f".{envelope['id']}.tmp"
+    temp.write_text(json.dumps(envelope))
+    temp.rename(args.outbox / f"{envelope['id']}.json")  # atomic: the harness sees all of it or nothing
+    note = ""
+    try:  # the harness keeps this up to date: is the recipient working right now?
+        them = json.loads(args.status.read_text()).get(to, {})
+    except (OSError, ValueError):
+        them = {}
+    if them.get("state") == "busy":
+        note += f" {to} is busy right now; it will read this when its current turn ends. Don't send it again."
+    elif them.get("state") in ("done", "failed"):
+        note += f" {to} has {them['state']} and won't read it."
+    if them.get("queued"):
+        note += f" ({them['queued']} earlier message(s) are already waiting for {to}.)"
+    if envelope["expect_reply"]:
+        note += " You'll hear back when they answer: end your turn to wait."
+    return f"Sent to {to}.{note}", False
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--me", required=True)
+    parser.add_argument("--outbox", required=True, type=Path)
+    parser.add_argument("--team", required=True, type=lambda s: s.split(","))
+    parser.add_argument("--status", required=True, type=Path)
+    args = parser.parse_args()
+
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        message = json.loads(line)
+        if "id" not in message:
+            continue  # a notification (e.g. notifications/initialized): nothing to answer
+        method, params = message.get("method"), message.get("params") or {}
+        if method == "initialize":
+            result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                      "capabilities": {"tools": {}}, "serverInfo": {"name": "swarm", "version": "0.1"}}
+        elif method == "tools/list":
+            result = {"tools": [tool(args.team, args.me)]}
+        elif method == "tools/call" and params.get("name") == "send_message":
+            text, failed = send(args, params.get("arguments") or {})
+            result = {"content": [{"type": "text", "text": text}], "isError": failed}
+        elif method == "ping":
+            result = {}
+        else:
+            reply = {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": f"unknown method {method}"}}
+            print(json.dumps(reply), flush=True)
+            continue
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

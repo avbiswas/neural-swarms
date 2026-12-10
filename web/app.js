@@ -20,7 +20,7 @@ const enc = encodeURIComponent;
 let S = fresh(null);
 function fresh(runId) {
   return { runId, source: null, timers: [], swarm: null, agents: {}, order: [], start: null, end: null, final: null,
-           files: [], view: null, dirty: false };
+           files: [], view: null, dirty: false, msgs: {} };
 }
 
 function agentFor(name) {
@@ -30,7 +30,8 @@ function agentFor(name) {
     S.order.push(name);
     S.agents[name] = { name, i, color: COLORS[i % COLORS.length], model: spec.model || "", budget: spec.budget_tokens || 0,
       prompt: spec.prompt || "", role: roleOf(spec.prompt || ""), state: "waiting", tokens: 0, tools: 0, failed: 0,
-      events: [], calls: {}, usage: [], acts: [], now: "", lastText: [], start: null, end: null };
+      events: [], calls: {}, usage: [], acts: [], now: "", lastText: [], start: null, end: null,
+      turns: 0, sleeps: [] };  // sleeps: [from, to|null] - idle between turns, waiting for mail
   }
   return S.agents[name];
 }
@@ -106,6 +107,7 @@ function onEvent(e) {
     case "agent_start": a.state = "running"; a.start = e.ts; a.model = e.model || a.model; a.now = "starting"; break;
     case "text": if (e.text.trim()) { a.lastText.push(e.text.trim()); a.lastText = a.lastText.slice(-3); a.now = e.text.trim(); a.acts.push({ ts: e.ts, id: e.id, label: "› " + plain(e.text) }); } break;
     case "tool_call": {
+      if (/send_message/.test(e.title || "")) break;  // the message event draws it
       const kind = kindOf(e), title = shortTitle(e.title, a.name);
       a.tools++; a.now = title;
       a.calls[e.call ?? e.id] = { kind, status: null, id: e.id, ts: e.ts, ...pathsOf(e, kind) };
@@ -119,7 +121,24 @@ function onEvent(e) {
       break;
     }
     case "usage": if (e.session) { a.tokens = (e.session.prompt_tokens || 0) + (e.session.completion_tokens || 0); a.usage.push([e.ts, a.tokens]); } break;
-    case "agent_done": a.state = "done"; a.end = e.ts; if (e.tokens) { a.tokens = e.tokens; a.usage.push([e.ts, a.tokens]); } a.now = "finished"; break;
+    case "turn_start": {
+      a.turns = e.turn; a.state = "running";
+      const z = a.sleeps.at(-1); if (z && z[1] == null) z[1] = e.ts;
+      if (e.turn > 1) {
+        for (const id of e.messages || []) { const m = S.msgs[id]; if (m) m.woke = m.woke ?? e.ts; }
+        a.now = "woken by " + ((e.messages || []).map((m) => `[${m}]`).join(", ") || "a notice");
+        a.acts.push({ ts: e.ts, id: e.id, label: "⏰ " + a.now });
+      }
+      break;
+    }
+    case "turn_end": a.state = "sleeping"; a.sleeps.push([e.ts, null]); a.now = "asleep · waiting for mail"; a.acts.push({ ts: e.ts, id: e.id, label: "… asleep" }); break;
+    case "message": {
+      S.msgs[e.msg] = { id: e.msg, from: a.name, to: e.to, ts: e.ts, text: e.text, expect: e.expect_reply, re: e.in_reply_to, woke: null };
+      a.acts.push({ ts: e.ts, id: e.id, label: `✉ → ${e.to}: ${plain(e.text)}` });
+      break;
+    }
+    case "agent_done": { const z = a.sleeps.at(-1); if (z && z[1] == null) z[1] = e.ts; }
+      a.state = "done"; a.end = e.ts; if (e.tokens) { a.tokens = e.tokens; a.usage.push([e.ts, a.tokens]); } a.now = "finished"; break;
     case "agent_error": a.state = "error"; a.end = e.ts; a.now = e.error; break;
   }
   if (S.view?.kind === "agent" && S.view.name === a.name) appendEvent(S.view.ctx, e);
@@ -202,7 +221,7 @@ async function openRun(runId) {
 
 function runState() {
   if (S.final) return S.final;
-  const running = S.order.filter((n) => S.agents[n].state === "running").length;
+  const running = S.order.filter((n) => ["running", "sleeping"].includes(S.agents[n].state)).length;
   return running ? "running" : S.start ? "starting" : "waiting";
 }
 
@@ -251,7 +270,7 @@ async function refreshFiles() {
   try { S.files = await (await fetch(`/api/runs/${enc(S.runId)}/files`)).json(); } catch { return; }
   const groups = new Map();
   for (const f of S.files) {
-    if (f.path.includes("/.agents/")) continue;  // the harness's settings for neural-code
+    if (/\/\.(agents|outbox)\//.test(f.path)) continue;  // harness plumbing: settings, unsent mail
     const key = groupOf(f.path);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(f);
@@ -295,6 +314,8 @@ function showOverview() {
         <span><i class="sw" style="background:var(--exec)"></i>run</span><span><i class="sw" style="background:var(--bad)"></i>failed</span>
         <span><i class="dia"></i>permission</span>
         <span><i class="area"></i>tokens used</span><span><i class="dash"></i>budget</span>
+        <span><svg width="22" height="10"><rect x="0" y="6" width="6" height="4" rx="1" fill="var(--paper)"/><path d="M3 8 C 9 8, 13 2, 19 2" class="lg-msg"/><circle cx="19" cy="2" r="1.8" fill="var(--ink)" stroke="var(--paper)"/></svg>message (sent → woke them)</span>
+        <span><i class="zz"></i>asleep</span>
         <span><svg width="22" height="10"><path d="M1 9 C 9 9, 13 1, 21 1" class="lg-arc"/></svg>read another agent's work</span>
         <span><svg width="22" height="10"><path d="M1 9 C 9 9, 13 1, 21 1" class="lg-arc miss"/></svg>looked, nothing there yet</span>
       </div>
@@ -319,7 +340,7 @@ function drawOverview() {
       <div class="ptitle right"><span class="state ${a.state}">${a.state}</span></div>
       <div class="role">${esc(a.role || "")}</div>
       <div>${meter(a, 26)}</div>
-      <div class="stats"><span><b>${a.tools}</b> tool calls</span>${a.failed ? `<span><b>${a.failed}</b> failed</span>` : ""}<span><b>${files}</b> files</span>
+      <div class="stats"><span><b>${a.tools}</b> tool calls</span>${a.failed ? `<span><b>${a.failed}</b> failed</span>` : ""}<span><b>${files}</b> files</span>${a.turns > 1 ? `<span><b>${a.turns}</b> turns</span>` : ""}
         ${a.start ? `<span><b>${clock((a.end || Date.now() / 1000) - a.start)}</b></span>` : ""}</div>
       ${a.lastText.length ? `<div class="latest">${esc(plain(a.lastText.join(" ")))}</div>` : ""}
     </div>`;
@@ -370,6 +391,12 @@ function drawTimeline() {
     for (const [ts, tok] of a.usage) { d += `H${x(ts)}V${(y = yTok(i, tok))}`; }
     d += `H${x(end)}V${f}Z`;
     lanes += `<path d="${d}" fill="${c}" fill-opacity=".13" stroke="${c}" stroke-opacity=".75" stroke-width="1"/>`;
+    for (const [z0, z1] of a.sleeps) {  // asleep: waiting for mail, costing nothing
+      const xa = x(z0), xb = x(z1 ?? (a.end || t1));
+      if (xb - xa < 2) continue;
+      lanes += `<rect class="tl-sleep" x="${xa}" y="${top(i) + 6}" width="${xb - xa}" height="${f - top(i) - 6}"/>` +
+        (xb - xa > 34 ? `<text class="tl-zz" x="${(xa + xb) / 2}" y="${top(i) + 17}">z z</text>` : "");
+    }
     if (a.budget) {
       const yb = yTok(i, a.budget);
       defs += `<clipPath id="tl-over-${i}"><rect x="0" y="0" width="${W}" height="${yb}"/></clipPath>`;
@@ -416,6 +443,20 @@ function drawTimeline() {
     }
   });
 
+  // messages: sender's lane when sent -> recipient's lane when it woke up to read it
+  let mail = "";
+  for (const m of Object.values(S.msgs)) {
+    const i = names.indexOf(m.from), j = names.indexOf(m.to);
+    if (i < 0 || j < 0) continue;
+    const x1 = x(m.ts), x2 = x(m.woke ?? m.ts), y1 = mid(i), y2 = mid(j);
+    const dx = Math.max(14, (x2 - x1) / 2), c = S.agents[m.from].color;
+    mail += `<path class="msg ${m.re ? "reply" : ""}" stroke="${c}" d="M${x1} ${y1} C${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}"/>` +
+      `<rect class="env" x="${x1 - 4}" y="${y1 - 3}" width="8" height="6" rx="1" fill="${c}"><title>[${m.id}] ${esc(m.from)} → ${esc(m.to)}: ${esc(m.text.slice(0, 200))}</title></rect>` +
+      (m.woke ? `<circle cx="${x2}" cy="${y2}" r="3" fill="var(--ink)" stroke="${c}" stroke-width="1.6"/>` : "");
+  }
+  // with messages in the run, they are the story; file reads step back
+  if (mail) arcs = `<g class="faded">${arcs}</g>`;
+  arcs += mail;
   const live = !S.final ? `<line class="tl-now" x1="${x(now)}" x2="${x(now)}" y1="0" y2="${H - 26}"/>` : "";
   const cut = S.replay ? x(S.replay.t) : W;
   box.innerHTML = `<svg class="tl-svg" width="${W}" height="${H}"><defs>${defs}<clipPath id="tl-cut"><rect id="tl-cut-r" x="0" y="0" width="${cut}" height="${H}"/></clipPath></defs>
@@ -437,7 +478,8 @@ function showTip(t) {
     const a = S.agents[n];
     const tok = (a.usage.filter((u) => u[0] <= t).pop() || [0, 0])[1];
     const act = a.acts.filter((x) => x.ts <= t).pop();
-    const what = !a.start || t < a.start ? "not started" : a.end && t >= a.end ? (a.state === "error" ? "✗ error" : "✓ finished") : act ? act.label : "starting";
+    const asleep = a.sleeps.some(([z0, z1]) => t >= z0 && t < (z1 ?? Infinity));
+    const what = !a.start || t < a.start ? "not started" : a.end && t >= a.end ? (a.state === "error" ? "✗ error" : "✓ finished") : asleep ? "… asleep, waiting for mail" : act ? act.label : "starting";
     return `<div class="tip-row"><i style="background:${a.color}"></i><b>${esc(n)}</b><span>${k(tok)}</span><span class="what">${esc(what)}</span></div>`;
   }).join("");
   tip.hidden = false;
@@ -490,7 +532,7 @@ window.addEventListener("resize", () => { if (S.view?.kind === "overview") drawT
 
 function drawOutputs() {
   if (!$("ov-outputs")) return;
-  const outs = S.files.filter((f) => /^(agents|shared)\//.test(f.path) && !f.path.includes("/.agents/")).sort((p, q) => q.mtime - p.mtime);
+  const outs = S.files.filter((f) => /^(agents|shared)\//.test(f.path) && !/\/\.(agents|outbox)\//.test(f.path)).sort((p, q) => q.mtime - p.mtime);
   $("ov-outputs").innerHTML = outs.length ? `<div class="outputs">${outs.map((f) => {
     const owner = ownerOf(f.path), a = S.agents[owner], shared = f.path.startsWith("shared/");
     return `<a class="out-row" href="#/run/${enc(S.runId)}/file/${enc(f.path)}">
@@ -550,6 +592,7 @@ function appendEvent(ctx, e, replay = false) {
       ctx.para.innerHTML = markdown(ctx.raw);
       break;
     case "tool_call": {
+      if (/send_message/.test(e.title || "")) break;  // shown as its ✉ message row instead
       ctx.para = null;
       if (!ctx.steps) ctx.steps = add(`<div class="t-steps"></div>`);
       const kind = kindOf(e);
@@ -564,7 +607,20 @@ function appendEvent(ctx, e, replay = false) {
       break;
     }
     case "permission": note("permission", `⚠ asked permission: ${esc(e.title)} → <b>${esc(e.decision)}</b>`); break;
-    case "agent_done": note("done", `✓ finished (${esc(e.stop)}) · ${k(e.tokens || 0)} tokens`); break;
+    case "message":
+      note("msg out", `✉ <b>[${e.msg}] → ${esc(e.to)}</b>${e.in_reply_to ? ` · answering [${e.in_reply_to}]` : ""}${e.expect_reply ? " · expects a reply" : ""}${e.wake === false ? " · note, doesn't wake them" : ""}<blockquote class="mail">${esc(e.text)}</blockquote>`);
+      break;
+    case "turn_start": {
+      if (e.turn < 2) break;
+      const got = (e.messages || []).map((id) => S.msgs[id]).filter(Boolean);
+      note("msg in", `⏰ <b>woken</b> · turn ${e.turn}` + got.map((m) =>
+        `<div class="mail-in"><b style="color:${S.agents[m.from]?.color}">[${m.id}] ${esc(m.from)}</b>${m.re ? ` · answering [${m.re}]` : ""}${m.expect ? " · expects a reply" : ""}<blockquote class="mail">${esc(m.text)}</blockquote></div>`).join(""));
+      break;
+    }
+    case "completion": if (e.how !== "reply") note("permission", `· your [${e.request}] to ${esc(e.by)}: <b>${esc(e.how)}</b> - ${esc(e.why)}`); break;
+    case "message_rejected": note("error", `✉ rejected (to ${esc(e.to ?? "?")}): ${esc(e.reason)}`); break;
+    case "turn_end": note("sleep", `… ended turn ${e.turn} · asleep until a message arrives`); break;
+    case "agent_done": note("done", `✓ finished (${esc(e.stop)}) · ${e.turns || 1} turns · ${k(e.tokens || 0)} tokens`); break;
     case "agent_error": note("error", `✗ error: ${esc(e.error)}`); break;
   }
   if (replay) return;
