@@ -24,6 +24,9 @@ def validate(config: SwarmConfig, caps: Caps, base: Path = Path(".")) -> list[st
     for agent_id, n in Counter(a.id for a in config.agents).items():
         if n > 1:
             problems.append(f"agent id '{agent_id}' is used {n} times")
+    for name, n in Counter(config.swarm.shared).items():
+        if n > 1:
+            problems.append(f"shared folder '{name}' is listed {n} times")
 
     if len(config.agents) > caps.max_agents:
         problems.append(f"{len(config.agents)} agents, but the cap is {caps.max_agents}")

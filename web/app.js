@@ -43,12 +43,33 @@ function roleOf(prompt) {
 
 const plain = (s) => String(s).replace(/[*_`#>|]/g, "").replace(/^\s*[-\d.]+\s+/, "").replace(/\s+/g, " ").trim();
 
-// Other agents whose folder this tool call reaches into (agents/<name>/...).
-function refsOf(e) {
-  const seen = new Set();
-  for (const m of String(e.title || "").matchAll(/agents\/([a-z0-9][a-z0-9-]*)/g)) if (m[1] !== e.agent) seen.add(m[1]);
-  return [...seen];
+// The files a tool call touched, relative to the run folder: what an edit wrote, or
+// what anything else looked at outside the agent's own folder.
+function pathsOf(e, kind) {
+  const marker = `/runs/${S.runId}/`, cwd = `file:///agents/${e.agent}/`;
+  const rel = (w) => {
+    if (w.includes(marker)) return w.slice(w.indexOf(marker) + marker.length);
+    if (w.startsWith("/") || w.startsWith("~")) return null;
+    try { return decodeURIComponent(new URL(w, cwd).pathname.slice(1)); } catch { return null; }
+  };
+  const words = String(e.title || "").split(/\s+/).slice(1).map((w) => w.replace(/^['"]|['"]$/g, ""));
+  if (kind === "edit") return { wrote: words[0] ? rel(words[0]) : null, reads: [] };
+  const mine = `agents/${e.agent}/`;
+  const reads = words.filter((w) => w.includes("/")).map(rel)
+    .filter((r) => r && !(r + "/").startsWith(mine) && /^(agents\/[^/]+|shared)\/?./.test(r + "/"));
+  return { wrote: null, reads };
 }
+
+// Who wrote a file: the folder it is in, or else the last agent that edited it.
+function ownerOf(path) {
+  const m = path.match(/^agents\/([^/]+)\//);
+  if (m) return m[1];
+  let best = null;
+  for (const n of S.order) for (const c of Object.values(S.agents[n].calls)) if (c.wrote === path && (!best || c.ts > best.ts)) best = { ts: c.ts, n };
+  return best?.n;
+}
+const groupOf = (path) => path.match(/^agents\/([^/]+)\//)?.[1] || path.match(/^(shared\/[^/]+)\//)?.[1] || "run";
+const inGroup = (path) => path.replace(/^(agents|shared)\/[^/]+\//, "");
 
 function kindOf(e) {
   if (e.kind && KIND_LABEL[e.kind]) return e.kind;
@@ -87,7 +108,7 @@ function onEvent(e) {
     case "tool_call": {
       const kind = kindOf(e), title = shortTitle(e.title, a.name);
       a.tools++; a.now = title;
-      a.calls[e.call ?? e.id] = { kind, status: null, id: e.id, ts: e.ts, refs: refsOf(e) };
+      a.calls[e.call ?? e.id] = { kind, status: null, id: e.id, ts: e.ts, ...pathsOf(e, kind) };
       a.acts.push({ ts: e.ts, id: e.id, label: `${KIND_LABEL[kind]} ${title}` });
       break;
     }
@@ -230,8 +251,8 @@ async function refreshFiles() {
   try { S.files = await (await fetch(`/api/runs/${enc(S.runId)}/files`)).json(); } catch { return; }
   const groups = new Map();
   for (const f of S.files) {
-    const m = f.path.match(/^agents\/([^/]+)\//);
-    const key = m ? m[1] : "run";
+    if (f.path.includes("/.agents/")) continue;  // the harness's settings for neural-code
+    const key = groupOf(f.path);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(f);
   }
@@ -240,9 +261,9 @@ async function refreshFiles() {
   $("rail-files").innerHTML = keys.length ? keys.map((g) => {
     const a = S.agents[g];
     return `<div class="f-group ${shut.has(g) ? "shut" : ""}" data-g="${esc(g)}">
-      <div class="f-head">${a ? `<span class="swatch" style="background:${a.color}"></span>` : ""}${esc(g === "run" ? "run files" : g)}</div>
+      <div class="f-head">${a ? `<span class="swatch" style="background:${a.color}"></span>` : ""}${g.startsWith("shared/") ? `<span class="shared-mark">⇄</span>` : ""}${esc(g === "run" ? "run files" : g)}</div>
       ${groups.get(g).map((f) => {
-        const name = g === "run" ? f.path : f.path.replace(/^agents\/[^/]+\//, "");
+        const name = g === "run" ? f.path : inGroup(f.path);
         const on = S.view?.kind === "file" && S.view.path === f.path;
         return `<a class="f-file ${now - f.mtime < 6 ? "fresh" : ""} ${on ? "on" : ""}" href="#/run/${enc(S.runId)}/file/${enc(f.path)}">
           <span class="n">${esc(name)}</span><span class="s">${f.size < 1024 ? f.size + " B" : (f.size / 1024).toFixed(1) + " KB"}</span></a>`;
@@ -366,21 +387,30 @@ function drawTimeline() {
     lanes += `<circle cx="${x(a.start)}" cy="${f}" r="2.6" fill="var(--ink)" stroke="${c}"/>`;
     if (a.end) lanes += `<circle cx="${x(a.end)}" cy="${f}" r="3" fill="${a.state === "error" ? "var(--bad)" : "var(--ok)"}"/>`;
 
-    // arcs: this agent reaching into someone else's folder
+    // arcs: this agent looking at a file or folder outside its own. Solid from the
+    // moment another agent wrote what it found; dashed if it looked in a
+    // teammate's folder before anything was there.
     const drawn = new Set();
     for (const call of Object.values(a.calls)) {
-      for (const r of call.refs || []) {
-        const j = names.indexOf(r);
-        if (j < 0) continue;
-        const wrote = Object.values(S.agents[r].calls).filter((w) => w.kind === "edit" && w.ts <= call.ts).pop();
-        const key = `${r}:${wrote ? wrote.id : "none"}:${Math.round(x(call.ts) / 6)}`;
+      for (const r of call.reads || []) {
+        const dir = r.endsWith("/") ? r : r + "/";
+        let wrote = null, by = null;
+        for (const m of names) {
+          if (m === n) continue;
+          for (const w of Object.values(S.agents[m].calls)) {
+            if (w.wrote && w.ts <= call.ts && (w.wrote === r || w.wrote.startsWith(dir)) && (!wrote || w.ts > wrote.ts)) { wrote = w; by = m; }
+          }
+        }
+        const j = names.indexOf(by || r.match(/^agents\/([^/]+)/)?.[1]);
+        if (j < 0 || j === i) continue;
+        const key = `${j}:${wrote ? wrote.id : "none"}:${Math.round(x(call.ts) / 6)}`;
         if (drawn.has(key)) continue;
         drawn.add(key);
         const x2 = x(call.ts), y2 = mid(i), y1 = mid(j);
         const x1 = wrote ? x(wrote.ts) : x2 - 28;
         const dx = Math.max(18, (x2 - x1) / 2);
         arcs += `<path class="arc ${wrote ? "" : "miss"}" stroke="${c}" d="M${x1} ${y1} C${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}"/>` +
-          (wrote ? `<circle cx="${x1}" cy="${y1}" r="2" fill="${S.agents[r].color}"/>` : `<circle cx="${x1}" cy="${y1}" r="2.2" fill="var(--ink)" stroke="${c}" stroke-opacity=".5"/>`) +
+          (wrote ? `<circle cx="${x1}" cy="${y1}" r="2" fill="${S.agents[names[j]].color}"/>` : `<circle cx="${x1}" cy="${y1}" r="2.2" fill="var(--ink)" stroke="${c}" stroke-opacity=".5"/>`) +
           `<circle cx="${x2}" cy="${y2}" r="2.4" fill="${c}"/>`;
       }
     }
@@ -460,12 +490,12 @@ window.addEventListener("resize", () => { if (S.view?.kind === "overview") drawT
 
 function drawOutputs() {
   if (!$("ov-outputs")) return;
-  const outs = S.files.filter((f) => f.path.startsWith("agents/")).sort((p, q) => q.mtime - p.mtime);
+  const outs = S.files.filter((f) => /^(agents|shared)\//.test(f.path) && !f.path.includes("/.agents/")).sort((p, q) => q.mtime - p.mtime);
   $("ov-outputs").innerHTML = outs.length ? `<div class="outputs">${outs.map((f) => {
-    const owner = f.path.split("/")[1], a = S.agents[owner];
+    const owner = ownerOf(f.path), a = S.agents[owner], shared = f.path.startsWith("shared/");
     return `<a class="out-row" href="#/run/${enc(S.runId)}/file/${enc(f.path)}">
       <span class="swatch" style="background:${a?.color || "var(--muted)"}"></span>
-      <span class="p">${esc(f.path.replace(/^agents\/[^/]+\//, ""))} <span class="m">· ${esc(owner)}</span></span>
+      <span class="p">${esc(shared ? f.path : inGroup(f.path))} <span class="m">· ${esc(owner || "?")}${shared ? " · shared" : ""}</span></span>
       <span class="m">${(f.size / 1024).toFixed(1)} KB</span><span class="m">${ago(f.mtime)}</span></a>`;
   }).join("")}</div>` : `<div class="empty">No files yet.</div>`;
 }
@@ -563,7 +593,7 @@ async function loadFile() {
   if (!f) { $("file-head").innerHTML = `<h1>${esc(v.path)}</h1><span class="chip">not there (yet)</span>`; return; }
   if (f.mtime === v.mtime) return;  // unchanged since we showed it
   v.mtime = f.mtime;
-  const owner = f.path.match(/^agents\/([^/]+)\//)?.[1], a = owner && S.agents[owner];
+  const owner = ownerOf(f.path), a = owner && S.agents[owner];
   $("file-head").innerHTML = `<h1>${esc(f.path.replace(/^agents\/[^/]+\//, ""))}</h1>
     ${a ? `<a class="chip" href="#/run/${enc(S.runId)}/agent/${enc(owner)}"><span class="swatch" style="background:${a.color}"></span>written by ${esc(owner)}</a>` : `<span class="chip">${esc(f.path)}</span>`}
     <span class="chip">${(f.size / 1024).toFixed(1)} KB</span><span class="chip">changed ${ago(f.mtime)}</span>`;

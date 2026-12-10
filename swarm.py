@@ -74,18 +74,48 @@ def launch(path, caps=None):
     run = RUNS / run_id
     run.mkdir(parents=True)
 
+    shared = [run / "shared" / name for name in config.swarm.shared]
+    for folder in shared:
+        folder.mkdir(parents=True)
+
     # Freeze what was launched: prompt files are read now, so later edits to
-    # control/ can't change a run that already started.
+    # control/ can't change a run that already started. Every prompt also gets
+    # told where things are - paths only exist once the run does.
     frozen = config.model_dump()
     for agent, spec in zip(config.agents, frozen["agents"]):
         if agent.prompt_file:
             spec["prompt"] = (path.parent / agent.prompt_file).read_text()
             spec["prompt_file"] = None
+        spec["prompt"] = spec["prompt"].rstrip() + "\n\n" + where_things_are(config, run, agent.id)
+        (run / "agents" / agent.id).mkdir(parents=True)
+        if Path(agent.command[0]).name == "neuralcode":
+            # neural-code may write only inside its own folder; this lets it write the
+            # shared ones too (its permission check and its OS sandbox both read it).
+            # The file lives outside the agent's folder, so the agent can't edit it.
+            folders = [str(f) for f in shared]
+            settings = run / "settings" / f"{agent.id}.json"
+            settings.parent.mkdir(exist_ok=True)
+            settings.write_text(json.dumps(
+                {"permissions": {"write_paths": folders}, "sandbox": {"write_paths": folders}}, indent=2))
+            spec["command"] = [*agent.command, "--settings", str(settings)]
     (run / "swarm.json").write_text(json.dumps(frozen, indent=2))
 
     REQUESTS.mkdir(parents=True, exist_ok=True)
     (REQUESTS / f"{run_id}.json").write_text(json.dumps({"id": run_id}))
     return run_id
+
+
+def where_things_are(config, run, me):
+    """The part of every prompt the harness writes: whose folder is where."""
+    lines = ["## Where things are (added by the harness)", "",
+             f"You are `{me}`. Your folder is {run / 'agents' / me}/ - your working directory. Keep your own work there.",
+             "", "Your teammates, all working at the same time as you. You can read their folders, not write in them:"]
+    lines += [f"- `{a.id}`: {run / 'agents' / a.id}/" for a in config.agents if a.id != me]
+    if config.swarm.shared:
+        lines += ["", "Shared folders - every agent can read and write them:"]
+        lines += [f"- {run / 'shared' / name}/" for name in config.swarm.shared]
+    lines += ["", "Everyone started when you did, so a teammate's file may not exist yet."]
+    return "\n".join(lines)
 
 
 def supervisor_url():

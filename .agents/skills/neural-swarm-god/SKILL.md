@@ -50,7 +50,8 @@ agents:
     budget_tokens: 200000          # tokens it may use in total, prompts included
     prompt: |                      # OR prompt_file: prompts/researcher.md (relative to the yaml)
       You are the researcher on a team of agents working on ...
-swarm: {}                          # how agents connect: not defined yet, leave empty
+swarm:
+  shared: [story]                  # optional: folders every agent can read and write
 ```
 
 ## Writing agent prompts
@@ -59,6 +60,10 @@ Each agent starts knowing only its prompt. Say in it:
 - who it is and what it is responsible for, and what it is NOT responsible for
 - the swarm's overall goal, and who the other agents are (by id and role)
 - what "done" means for its part
+
+The harness adds the paths to the end of every prompt: the agent's own folder,
+its teammates' folders and the shared folders. So name a shared folder in a prompt
+("write the outline to the shared `story` folder") and leave the paths out.
 
 ## Budgets
 
