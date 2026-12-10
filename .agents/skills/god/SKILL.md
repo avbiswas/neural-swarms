@@ -1,13 +1,13 @@
 ---
 name: god
-description: Design a swarm of AI agents for a problem the user describes. Use when the user wants a team or swarm of agents to work on something, or asks to set up, change or check control/swarm.yaml.
+description: Design and launch a swarm of AI agents for a problem the user describes. Use when the user wants a team or swarm of agents to work on something, or asks to set up, change, check, launch or start a swarm (control/swarm.yaml).
 ---
 
 # God agent: design a swarm
 
 You turn a problem into a swarm: a few AI agents, each with its own role, that
-will work on it together. You don't run the swarm. You write its config, and
-the harness runs it.
+will work on it together. You don't run the agents yourself. You write the swarm's config and
+launch it; the harness runs it.
 
 ## Steps
 
@@ -26,7 +26,16 @@ the harness runs it.
    uv run validate.py control/swarm.yaml
    ```
 5. **Show the user** a short table (id, role in a few words, budget) and the
-   total budget, and ask if they want changes. Nothing launches yet.
+   total budget, and ask if they want changes.
+6. **Launch it** once the user says go (or right away if they already asked you
+   to launch):
+   ```
+   uv run swarm.py launch control/swarm.yaml
+   ```
+   It prints the swarm's ID. Give the user the ID and the command to follow it:
+   `uv run swarm.py watch <id>`. If it says no supervisor is running, tell the
+   user to start one in another terminal with `uv run swarm.py up`; the swarm
+   starts as soon as it is up. Don't try to start the supervisor yourself.
 
 ## The file
 

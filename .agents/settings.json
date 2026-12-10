@@ -1,3 +1,10 @@
 {
-  "sandbox": {"write_paths": ["~/.cache/uv"]}
+  "sandbox": {"write_paths": ["~/.cache/uv"]},
+  "permissions": {
+    "bash": {
+      "uv run validate.py*": "allow",
+      "uv run swarm.py launch*": "allow",
+      "uv run swarm.py ls*": "allow"
+    }
+  }
 }
