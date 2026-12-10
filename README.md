@@ -31,9 +31,10 @@ uv run validate.py control/swarm.yaml --max-agents 8 --max-tokens 2000000
 Every swarm gets an ID, and you follow it by that ID.
 
 ```bash
-uv run swarm.py up                          # terminal 1: the supervisor (starts swarms when asked)
+uv run swarm.py up                          # the supervisor + web view at http://localhost:8642
 uv run swarm.py launch control/swarm.yaml   # prints an ID like night-train-mystery-584c (the God agent runs this)
-uv run swarm.py watch night-train-mystery-584c   # stream every agent, prefixed by its id
+                                            # and a link: http://localhost:8642/#/run/night-train-mystery-584c
+uv run swarm.py watch night-train-mystery-584c   # the same stream in the terminal, prefixed by agent id
 uv run swarm.py ls                          # every run and its state
 uv run swarm.py stop <id>
 ```
@@ -51,3 +52,13 @@ runs/<id>/
 ```
 
 From Python: `from swarm import launch; run_id = launch("control/swarm.yaml")`.
+
+### The web view
+
+`up` also serves a page (`web.py` + `web/index.html`, standard library only, no build step):
+
+- **Runs**: every run, its state and goal.
+- **A run** (`#/run/<id>`): one column per agent, streaming live over Server-Sent Events: its text (markdown rendered), tool calls (click one to see its output; ✓ or ✗ when it finishes), permission requests, and a token count. Totals and elapsed time at the top.
+- **Files**: the run folder on disk, refreshed every 1.5 seconds; files changed in the last few seconds turn green. Click one to read it. It reloads when it changes, and the link (`#/run/<id>?file=agents/editor-integrator/final-story.md`) points straight at it.
+
+Like `watch`, the page only reads: `events.db` and the run folder. It binds to localhost.

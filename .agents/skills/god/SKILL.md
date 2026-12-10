@@ -32,8 +32,9 @@ launch it; the harness runs it.
    ```
    uv run swarm.py launch control/swarm.yaml
    ```
-   It prints the swarm's ID. Give the user the ID and the command to follow it:
-   `uv run swarm.py watch <id>`. If it says no supervisor is running, tell the
+   It prints the swarm's ID and a link to follow it in the browser. Give the
+   user both (and `uv run swarm.py watch <id>` for the terminal). If it says no
+   supervisor is running, tell the
    user to start one in another terminal with `uv run swarm.py up`; the swarm
    starts as soon as it is up. Don't try to start the supervisor yourself.
 

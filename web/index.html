@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>neural-swarms</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0e1116; --panel: #151a21; --panel-2: #1b212a; --line: #262d38;
+    --text: #d7dde5; --muted: #7d8794; --accent: #7aa2f7;
+    --ok: #9ece6a; --bad: #f7768e; --warn: #e0af68;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.5 var(--sans); }
+  a { color: inherit; text-decoration: none; }
+  header { height: 44px; display: flex; align-items: center; gap: 14px; padding: 0 16px;
+           border-bottom: 1px solid var(--line); background: var(--panel); }
+  header .logo { font-weight: 700; letter-spacing: .02em; }
+  header .logo span { color: var(--accent); }
+  header .crumb { color: var(--muted); font-family: var(--mono); }
+  header .right { margin-left: auto; display: flex; gap: 18px; color: var(--muted); font-family: var(--mono); }
+  header .right b { color: var(--text); font-weight: 600; }
+
+  /* runs list */
+  #home { max-width: 980px; margin: 32px auto; padding: 0 16px; }
+  #home h1 { font-size: 15px; font-weight: 600; color: var(--muted); margin: 0 0 12px; }
+  .runs { width: 100%; border-collapse: collapse; }
+  .runs td { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  .runs tr:hover td { background: var(--panel); cursor: pointer; }
+  .runs .id { font-family: var(--mono); color: var(--accent); }
+  .runs .goal { color: var(--muted); max-width: 460px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .empty { color: var(--muted); padding: 40px 0; text-align: center; }
+
+  /* run view */
+  #run { display: none; height: calc(100% - 44px); }
+  #run.on { display: grid; grid-template-columns: 250px 1fr; }
+  #run.viewing { grid-template-columns: 250px 1fr 42%; }
+  .goal-bar { grid-column: 1 / -1; padding: 8px 16px; color: var(--muted); border-bottom: 1px solid var(--line); }
+  #run { grid-template-rows: auto 1fr; }
+
+  aside { border-right: 1px solid var(--line); overflow: auto; padding: 10px 0; background: var(--panel); }
+  aside h2, .viewer h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+                          margin: 4px 14px 8px; font-weight: 600; }
+  .file { display: flex; gap: 8px; padding: 3px 14px; font-family: var(--mono); font-size: 12px; cursor: pointer;
+          white-space: nowrap; }
+  .file:hover { background: var(--panel-2); }
+  .file.open { background: #233049; }
+  .file .name { overflow: hidden; text-overflow: ellipsis; }
+  .file .size { margin-left: auto; color: var(--muted); }
+  .file.fresh .name { color: var(--ok); }
+  .folder { padding: 6px 14px 2px; color: var(--muted); font-family: var(--mono); font-size: 12px; }
+
+  .agents { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(340px, 1fr); gap: 1px;
+            background: var(--line); overflow-x: auto; min-height: 0; }
+  .agent { display: flex; flex-direction: column; background: var(--bg); min-height: 0; }
+  .agent .head { padding: 10px 12px; border-bottom: 1px solid var(--line); background: var(--panel);
+                 display: flex; align-items: center; gap: 8px; }
+  .agent .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+  .agent .name { font-weight: 600; font-family: var(--mono); }
+  .agent .model { color: var(--muted); font-size: 11px; font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .agent .head > span:nth-child(2) { min-width: 0; }
+  .agent .meta { white-space: nowrap; }
+  .agent .meta { margin-left: auto; display: flex; gap: 8px; align-items: center; font-family: var(--mono); font-size: 11px; }
+  .pill { padding: 1px 7px; border-radius: 10px; background: var(--panel-2); color: var(--muted); }
+  .pill.running { color: var(--accent); }
+  .pill.running::before { content: "● "; animation: pulse 1.2s infinite; }
+  .pill.done { color: var(--ok); }
+  .pill.error { color: var(--bad); }
+  @keyframes pulse { 50% { opacity: .3; } }
+  .agent .body { overflow-y: auto; padding: 10px 12px 40px; flex: 1; }
+
+  .text { margin: 6px 0; }
+  .text p { margin: 0 0 6px; } .text ul { margin: 0 0 6px; padding-left: 18px; }
+  .text h1, .text h2, .text h3 { font-size: 13px; margin: 8px 0 4px; }
+  .tool { margin: 4px 0; font-family: var(--mono); font-size: 12px; }
+  .tool summary { color: var(--muted); cursor: pointer; list-style: none; white-space: nowrap; overflow: hidden;
+                  text-overflow: ellipsis; }
+  .tool .st { display: inline-block; width: 14px; }
+  .tool .st::after { content: "→"; }
+  .tool .st.completed::after { content: "✓"; color: var(--ok); }
+  .tool .st.failed::after { content: "✗"; color: var(--bad); }
+  .tool pre { margin: 4px 0 8px 14px; padding: 8px; background: var(--panel); border-radius: 4px;
+              max-height: 260px; overflow: auto; white-space: pre-wrap; color: #aab4c0; }
+  .note { font-family: var(--mono); font-size: 12px; margin: 6px 0; }
+  .note.permission { color: var(--warn); }
+  .note.error { color: var(--bad); }
+  .note.done { color: var(--ok); }
+
+  .viewer { border-left: 1px solid var(--line); display: none; flex-direction: column; min-height: 0; background: var(--panel); }
+  #run.viewing .viewer { display: flex; }
+  .viewer .bar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  .viewer .path { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .viewer .bar .info { color: var(--muted); font-family: var(--mono); font-size: 11px; margin-left: auto; white-space: nowrap; }
+  .viewer button { background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 4px; cursor: pointer; }
+  .viewer .content { overflow: auto; padding: 14px 18px; flex: 1; }
+  .viewer pre { margin: 0; white-space: pre-wrap; font-family: var(--mono); font-size: 12px; }
+  .md h1, .md h2, .md h3 { margin: 1em 0 .4em; } .md h1 { font-size: 20px; } .md h2 { font-size: 16px; }
+  .md p { margin: .6em 0; } .md code { font-family: var(--mono); background: var(--panel-2); padding: 0 3px; }
+  .md hr { border: 0; border-top: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<header>
+  <a class="logo" href="#/">neural<span>-swarms</span></a>
+  <span class="crumb" id="crumb"></span>
+  <div class="right" id="totals"></div>
+</header>
+
+<section id="home">
+  <h1>Runs</h1>
+  <table class="runs" id="runs"></table>
+</section>
+
+<section id="run">
+  <div class="goal-bar" id="goal"></div>
+  <aside><h2>Files</h2><div id="files"></div></aside>
+  <div class="agents" id="agents"></div>
+  <div class="viewer">
+    <div class="bar"><span class="path" id="vpath"></span><span class="info" id="vinfo"></span>
+      <button onclick="closeFile()">close</button></div>
+    <div class="content" id="vcontent"></div>
+  </div>
+</section>
+
+<script>
+const COLORS = ["#7dcfff", "#e0af68", "#bb9af7", "#9ece6a", "#7aa2f7", "#f7768e", "#73daca", "#ff9e64"];
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const fmt = (n) => (n || 0).toLocaleString();
+const ago = (ts) => { const s = Date.now() / 1000 - ts; return s < 60 ? `${s | 0}s ago` : s < 3600 ? `${s / 60 | 0}m ago` : `${s / 3600 | 0}h ago`; };
+
+let source = null, timers = [];
+function stop() { if (source) source.close(); source = null; timers.forEach(clearInterval); timers = []; }
+
+// ------------------------------------------------------------ routing
+function route() {
+  stop();
+  const m = location.hash.match(/^#\/run\/([^?]+)(?:\?file=(.+))?$/);
+  if (m) { showRun(decodeURIComponent(m[1])); if (m[2]) openFile(decodeURIComponent(m[2])); } else showHome();
+}
+window.addEventListener("hashchange", route);
+
+// ------------------------------------------------------------ runs list
+async function showHome() {
+  $("home").style.display = "block"; $("run").className = ""; $("crumb").textContent = ""; $("totals").innerHTML = "";
+  const draw = async () => {
+    const runs = await (await fetch("/api/runs")).json();
+    $("runs").innerHTML = runs.length ? runs.map((r) => `
+      <tr onclick="location.hash='#/run/${encodeURIComponent(r.id)}'">
+        <td class="id">${esc(r.id)}</td><td>${r.agents} agents</td>
+        <td class="goal">${esc(r.goal)}</td><td><span class="pill ${r.state.startsWith("running") ? "running" : r.state === "finished" ? "done" : ""}">${esc(r.state)}</span></td>
+        <td style="color:var(--muted)">${ago(r.started)}</td></tr>`).join("")
+      : `<tr><td class="empty">No runs yet. Launch one: <code>uv run swarm.py launch control/swarm.yaml</code></td></tr>`;
+  };
+  draw(); timers.push(setInterval(draw, 2000));
+}
+
+// ------------------------------------------------------------ one run
+let agents = {}, runId = null, openPath = null, openMtime = null, started = null;
+
+function showRun(id) {
+  runId = id; agents = {}; openPath = null; started = null; drawTotals.final = null;
+  $("home").style.display = "none"; $("run").className = "on";
+  $("crumb").textContent = "/ " + id; $("agents").innerHTML = ""; $("files").innerHTML = ""; $("goal").textContent = "";
+  source = new EventSource(`/api/runs/${encodeURIComponent(id)}/events`);
+  source.onmessage = (m) => onEvent(JSON.parse(m.data));
+  refreshFiles(); timers.push(setInterval(refreshFiles, 1500), setInterval(drawTotals, 1000));
+}
+
+function column(name, index) {
+  if (agents[name]) return agents[name];
+  const el = document.createElement("div");
+  el.className = "agent";
+  el.innerHTML = `<div class="head"><span class="dot" style="background:${COLORS[index % COLORS.length]}"></span>
+      <span><div class="name">${esc(name)}</div><div class="model"></div></span>
+      <span class="meta"><span class="tokens">0 tok</span><span class="pill">waiting</span></span></div>
+    <div class="body"></div>`;
+  $("agents").appendChild(el);
+  const a = agents[name] = {el, body: el.querySelector(".body"), tokens: 0, state: "waiting", para: null, calls: {}};
+  a.body.addEventListener("scroll", () => { a.pinned = a.body.scrollTop + a.body.clientHeight >= a.body.scrollHeight - 30; });
+  a.pinned = true;
+  return a;
+}
+
+// Paths inside the agent's own folder are shown relative to it.
+function short(title, agent) {
+  const marker = `/runs/${runId}/agents/${agent}/`;
+  return String(title ?? "").split(" ").map((w) => w.includes(marker) ? w.slice(w.indexOf(marker) + marker.length) || "." : w).join(" ");
+}
+
+function setState(a, state) { a.state = state; const p = a.el.querySelector(".pill"); p.className = "pill " + state; p.textContent = state; }
+function setTokens(a, n) { a.tokens = n; a.el.querySelector(".tokens").textContent = fmt(n) + " tok"; }
+function add(a, html) { a.para = null; a.body.insertAdjacentHTML("beforeend", html); return a.body.lastElementChild; }
+
+function onEvent(e) {
+  if (e.type === "run_start") {
+    started = e.ts; $("goal").textContent = e.goal;
+    e.agents.forEach((name, i) => column(name, i));
+    return;
+  }
+  if (e.type === "run_done") { drawTotals(e.stopped ? "stopped" : "finished"); return; }
+  const a = column(e.agent, Object.keys(agents).length);
+  switch (e.type) {
+    case "agent_start":
+      a.el.querySelector(".model").textContent = e.model; setState(a, "running"); break;
+    case "text":
+      if (!e.text.trim()) { a.para = null; break; }          // a blank line ends the paragraph
+      if (!a.para) { a.para = add(a, `<div class="text md"></div>`); a.raw = ""; }
+      a.raw += (a.raw ? "\n" : "") + e.text;
+      a.para.innerHTML = markdown(a.raw);  // agents write markdown; show it the way they meant it
+      break;
+    case "tool_call":
+      a.calls[e.call] = add(a, `<details class="tool"><summary><span class="st"></span>${esc(short(e.title, e.agent))}</summary><pre>…</pre></details>`);
+      break;
+    case "tool_result": {
+      const el = a.calls[e.call];
+      if (el) { el.querySelector(".st").className = "st " + e.status; el.querySelector("pre").textContent = e.output || "(no output)"; }
+      break;
+    }
+    case "permission":
+      add(a, `<div class="note permission">? ${esc(e.title)} → ${esc(e.decision)}</div>`); break;
+    case "usage":
+      if (e.session) setTokens(a, (e.session.prompt_tokens || 0) + (e.session.completion_tokens || 0)); break;
+    case "agent_done":
+      if (e.tokens) setTokens(a, e.tokens);
+      setState(a, "done"); add(a, `<div class="note done">done (${esc(e.stop)})</div>`); break;
+    case "agent_error":
+      setState(a, "error"); add(a, `<div class="note error">error: ${esc(e.error)}</div>`); break;
+  }
+  if (a.pinned) a.body.scrollTop = a.body.scrollHeight;
+}
+
+function drawTotals(final) {
+  const list = Object.values(agents);
+  const running = list.filter((a) => a.state === "running").length;
+  const tokens = list.reduce((s, a) => s + a.tokens, 0);
+  if (final) drawTotals.final = final;
+  const state = drawTotals.final || (running ? `${running} running` : list.length ? "starting" : "waiting");
+  const secs = started ? (Date.now() / 1000 - started) | 0 : 0;
+  $("totals").innerHTML = `<span><b>${list.length}</b> agents</span><span><b>${fmt(tokens)}</b> tokens</span>` +
+    (drawTotals.final ? "" : `<span><b>${secs / 60 | 0}:${String(secs % 60).padStart(2, "0")}</b></span>`) +
+    `<span><b>${esc(state)}</b></span>`;
+}
+
+// ------------------------------------------------------------ files
+async function refreshFiles() {
+  const list = await (await fetch(`/api/runs/${encodeURIComponent(runId)}/files`)).json();
+  const now = Date.now() / 1000;
+  let html = "", folder = null;
+  for (const f of list) {
+    const dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
+    if (dir !== folder) { folder = dir; if (dir) html += `<div class="folder">${esc(dir)}/</div>`; }
+    const size = f.size < 1024 ? f.size + " B" : (f.size / 1024).toFixed(1) + " KB";
+    html += `<div class="file ${now - f.mtime < 5 ? "fresh" : ""} ${f.path === openPath ? "open" : ""}"
+      onclick="openFile('${esc(f.path)}')" style="padding-left:${dir ? 24 : 14}px">
+      <span class="name">${esc(f.path.split("/").pop())}</span><span class="size">${size}</span></div>`;
+    if (f.path === openPath && f.mtime !== openMtime) loadFile(f);  // it changed: show the new version
+  }
+  $("files").innerHTML = html;
+}
+
+// The open file is part of the address, so a link can point straight at it.
+function openFile(path) {
+  openPath = path; openMtime = null; $("run").className = "on viewing"; refreshFiles();
+  history.replaceState(null, "", `#/run/${encodeURIComponent(runId)}?file=${encodeURIComponent(path)}`);
+}
+function closeFile() {
+  openPath = null; $("run").className = "on"; refreshFiles();
+  history.replaceState(null, "", `#/run/${encodeURIComponent(runId)}`);
+}
+
+async function loadFile(f) {
+  openMtime = f.mtime;
+  const text = await (await fetch(`/api/runs/${encodeURIComponent(runId)}/file?path=${encodeURIComponent(f.path)}`)).text();
+  $("vpath").textContent = f.path;
+  $("vinfo").textContent = `${fmt(f.size)} bytes · changed ${ago(f.mtime)}`;
+  $("vcontent").innerHTML = f.path.endsWith(".md") ? `<div class="md">${markdown(text)}</div>`
+    : `<pre>${esc(f.path.endsWith(".json") ? pretty(text) : text)}</pre>`;
+}
+function pretty(t) { try { return JSON.stringify(JSON.parse(t), null, 2); } catch { return t; } }
+
+// Just enough markdown to read a story, a plan or an agent's reply. Line by line:
+// headings, rules, "- " lists, and everything else as paragraphs.
+function markdown(src) {
+  const inline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+                              .replace(/\*([^*\s][^*]*)\*/g, "<i>$1</i>");
+  let html = "", para = [], list = [];
+  const flush = () => {
+    if (para.length) html += `<p>${para.map(inline).join("<br>")}</p>`;
+    if (list.length) html += `<ul>${list.map((l) => `<li>${inline(l)}</li>`).join("")}</ul>`;
+    para = []; list = [];
+  };
+  for (const line of src.split("\n")) {
+    const h = line.match(/^(#{1,4})\s+(.*)$/), li = line.match(/^\s*[-*]\s+(.*)$/);
+    if (!line.trim()) flush();
+    else if (h) { flush(); html += `<h${Math.min(h[1].length, 3)}>${inline(h[2])}</h${Math.min(h[1].length, 3)}>`; }
+    else if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { flush(); html += "<hr>"; }
+    else if (li) { if (para.length) { const keep = list; list = []; flush(); list = keep; } list.push(li[1]); }
+    else { if (list.length) { const keep = para; para = []; flush(); para = keep; } para.push(line); }
+  }
+  flush();
+  return html;
+}
+
+route();
+</script>
+</body>
+</html>

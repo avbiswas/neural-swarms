@@ -1,0 +1,133 @@
+"""The browser view: follow any swarm by its ID, and look at its files as they're written.
+
+Started by `swarm.py up`, next to the supervisor. Plain standard library: an
+HTTP server, and Server-Sent Events for the live stream.
+
+  /                                the page (web/index.html); #/run/<id> follows a run
+  /api/runs                        every run and its state
+  /api/runs/<id>/events            the run's events, live (SSE); reconnects pick up where they left off
+  /api/runs/<id>/files             every file in the run folder, with size and last change
+  /api/runs/<id>/file?path=...     one file's contents
+
+Read-only, like every view: it never writes to a run or talks to an agent.
+"""
+
+import json
+import sqlite3
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parent
+RUNS = ROOT / "runs"
+PAGE = ROOT / "web" / "index.html"
+MAX_FILE = 512 * 1024  # bigger files are cut; this is a viewer, not a download server
+
+
+def read_db(run_id):
+    path = RUNS / run_id / "events.db"
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True) if path.exists() else None
+
+
+def run_info(run_id):
+    """What the runs list shows: state, agents, when it started."""
+    run = RUNS / run_id
+    swarm = json.loads((run / "swarm.json").read_text()) if (run / "swarm.json").exists() else {}
+    info = {"id": run_id, "name": swarm.get("name"), "goal": swarm.get("goal"),
+            "agents": len(swarm.get("agents", [])), "started": run.stat().st_mtime, "state": "waiting"}
+    db = read_db(run_id)
+    if db:
+        types = [t for (t,) in db.execute("select type from events")]
+        finished = types.count("agent_done") + types.count("agent_error")
+        info["state"] = "finished" if "run_done" in types else f"running {finished}/{info['agents']}"
+        first = db.execute("select ts from events order by id limit 1").fetchone()
+        info["started"] = first[0] if first else info["started"]
+    return info
+
+
+def files(run_id):
+    run = RUNS / run_id
+    out = []
+    for path in sorted(run.rglob("*")):
+        rel = path.relative_to(run)
+        if path.is_file() and not rel.name.startswith("events.db"):
+            stat = path.stat()
+            out.append({"path": str(rel), "size": stat.st_size, "mtime": stat.st_mtime})
+    return out
+
+
+def inside(run_id, rel):
+    """The file, if it is really inside this run's folder. No ../ tricks."""
+    run = (RUNS / run_id).resolve()
+    path = (run / rel).resolve()
+    return path if path.is_relative_to(run) and path.is_file() else None
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # keep the supervisor's terminal for the supervisor
+
+    def send(self, body, kind="application/json", status=200):
+        data = body if isinstance(body, bytes) else body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        parts = [p for p in url.path.split("/") if p]
+        try:
+            if not parts:
+                return self.send(PAGE.read_bytes(), "text/html; charset=utf-8")
+            if parts == ["api", "runs"]:
+                runs = [run_info(p.name) for p in RUNS.glob("*/")] if RUNS.exists() else []
+                return self.send(json.dumps(sorted(runs, key=lambda r: -r["started"])))
+            if len(parts) == 4 and parts[:2] == ["api", "runs"]:
+                run_id, what = parts[2], parts[3]
+                if not (RUNS / run_id).is_dir() or "/" in run_id or run_id.startswith("."):
+                    return self.send('{"error": "no such run"}', status=404)
+                if what == "events":
+                    return self.stream(run_id)
+                if what == "files":
+                    return self.send(json.dumps(files(run_id)))
+                if what == "file":
+                    path = inside(run_id, parse_qs(url.query).get("path", [""])[0])
+                    if not path:
+                        return self.send('{"error": "no such file"}', status=404)
+                    data = path.read_bytes()[:MAX_FILE]
+                    return self.send(data.decode("utf-8", "replace"), "text/plain; charset=utf-8")
+            self.send('{"error": "not found"}', status=404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the browser went away
+
+    def stream(self, run_id):
+        """Every event after the last one the browser saw, then new ones as they land."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        last = int(self.headers.get("Last-Event-ID") or 0)  # EventSource sends this on reconnect
+        db = None
+        while True:
+            db = db or read_db(run_id)  # the harness may not have started yet
+            rows = db.execute("select id, ts, agent, type, data from events where id > ? order by id",
+                              (last,)).fetchall() if db else []
+            for last, ts, agent, type_, data in rows:
+                event = {"id": last, "ts": ts, "agent": agent, "type": type_, **json.loads(data)}
+                self.wfile.write(f"id: {last}\ndata: {json.dumps(event)}\n\n".encode())
+            if not rows:
+                self.wfile.write(b": still here\n\n")  # keeps the connection alive, and notices if it isn't
+            self.wfile.flush()
+            time.sleep(0.3)
+
+
+def serve(port):
+    """Start the web view in the background. Returns the URL."""
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://localhost:{port}"

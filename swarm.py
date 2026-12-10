@@ -1,6 +1,6 @@
 """The swarm harness: launch a swarm, get an ID, follow it.
 
-  uv run swarm.py up                       the supervisor: starts swarms when asked (run it once, in a terminal)
+  uv run swarm.py up                       the supervisor + web view at http://localhost:8642 (run it once, in a terminal)
   uv run swarm.py launch control/swarm.yaml   validate, ask the supervisor to start it, print its ID
   uv run swarm.py watch <id>               stream what every agent is doing
   uv run swarm.py ls                       every run and how it's doing
@@ -88,19 +88,25 @@ def launch(path, caps=None):
     return run_id
 
 
-def supervisor_running():
-    return HEARTBEAT.exists() and time.time() - HEARTBEAT.stat().st_mtime < 5
+def supervisor_url():
+    """The web view's address if a supervisor is up, else None."""
+    if HEARTBEAT.exists() and time.time() - HEARTBEAT.stat().st_mtime < 5:
+        return HEARTBEAT.read_text().strip() or None
+    return None
 
 
 # ---------------------------------------------------------------- the supervisor
 
-def up():
-    """Start a harness for every launch request. Ctrl-C to quit (runs keep going)."""
+def up(port=8642):
+    """Start the web view, then a harness for every launch request. Ctrl-C to quit (runs keep going)."""
+    import web
+
     REQUESTS.mkdir(parents=True, exist_ok=True)
-    print(f"supervisor up · watching {REQUESTS.relative_to(ROOT)}/ · ctrl-c to quit")
+    url = web.serve(port)
+    print(f"supervisor up · {url} · watching {REQUESTS.relative_to(ROOT)}/ · ctrl-c to quit", flush=True)
     running = {}
     while True:
-        HEARTBEAT.touch()
+        HEARTBEAT.write_text(url)  # "I'm alive", and where to look
         for request in sorted(REQUESTS.glob("*.json")):
             try:
                 run_id = json.loads(request.read_text())["id"]
@@ -113,10 +119,10 @@ def up():
                 stdout=out, stderr=out, stdin=subprocess.DEVNULL,
                 start_new_session=True,  # its own process group: ctrl-c here doesn't kill it
             )
-            print(f"▶ started {run_id}    watch: uv run swarm.py watch {run_id}")
+            print(f"▶ started {run_id}    {url}/#/run/{run_id}", flush=True)
         for run_id, process in list(running.items()):
             if process.poll() is not None:
-                print(f"■ finished {run_id}")
+                print(f"■ finished {run_id}", flush=True)
                 del running[run_id]
         time.sleep(0.5)
 
@@ -189,9 +195,10 @@ class Agent:
             return
         self.flush()
         if kind == "tool_call":
-            log(self.db, self.id, "tool_call", title=update.get("title"), input=update.get("rawInput"))
+            log(self.db, self.id, "tool_call", call=update.get("toolCallId"), title=update.get("title"),
+                input=update.get("rawInput"))
         elif kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
-            log(self.db, self.id, "tool_result", status=update["status"],
+            log(self.db, self.id, "tool_result", call=update.get("toolCallId"), status=update["status"],
                 output=str(update.get("rawOutput") or "")[:2000])
         elif kind == "usage_update":
             meta = update.get("_meta", {}).get("neuralcode", {})
@@ -349,7 +356,7 @@ def stop(run_id):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("up")
+    commands.add_parser("up").add_argument("--port", type=int, default=8642)
     p = commands.add_parser("launch")
     p.add_argument("file")
     p.add_argument("--max-agents", type=int, default=Caps().max_agents)
@@ -364,7 +371,7 @@ def main():
 
     if args.command == "up":
         try:
-            up()
+            up(args.port)
         except KeyboardInterrupt:
             print("\nsupervisor down (running swarms keep going)")
     elif args.command == "launch":
@@ -373,9 +380,12 @@ def main():
         except (ValidationError, ValueError) as broken:
             sys.exit(f"not launched:\n{broken}")
         print(run_id)
-        print(f"watch: uv run swarm.py watch {run_id}", file=sys.stderr)
-        if not supervisor_running():
+        url = supervisor_url()
+        if url:
+            print(f"follow it: {url}/#/run/{run_id}", file=sys.stderr)
+        else:
             print("note: no supervisor is running. Start one with `uv run swarm.py up`.", file=sys.stderr)
+        print(f"or in the terminal: uv run swarm.py watch {run_id}", file=sys.stderr)
     elif args.command == "watch":
         try:
             watch(args.id, args.agent)
