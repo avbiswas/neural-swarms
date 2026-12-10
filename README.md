@@ -2,7 +2,7 @@
 
 A minimal harness that gives birth to swarms of coding agents. Describe a problem, and the `neural-swarm-god` agent designs a team of agents for it; the harness runs them and records everything they do.
 
-https://github.com/user-attachments/assets/5f95b473-6367-454c-9882-b6133133e41a
+https://github.com/user-attachments/assets/490cd51a-0541-4cf4-a768-75bd01db72d4
 
 > **Work in progress.** Being built step by step for a video on [Neural Breakdown with AVB](https://www.youtube.com/@avb_fj). The agents run side by side but can't share their work with each other yet, and token budgets aren't enforced yet.
 
