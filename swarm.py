@@ -196,7 +196,7 @@ class Agent:
         self.flush()
         if kind == "tool_call":
             log(self.db, self.id, "tool_call", call=update.get("toolCallId"), title=update.get("title"),
-                input=update.get("rawInput"))
+                kind=update.get("kind"), input=update.get("rawInput"))
         elif kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
             log(self.db, self.id, "tool_result", call=update.get("toolCallId"), status=update["status"],
                 output=str(update.get("rawOutput") or "")[:2000])

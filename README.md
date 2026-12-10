@@ -14,7 +14,7 @@ https://github.com/user-attachments/assets/490cd51a-0541-4cf4-a768-75bd01db72d4
 - **The `neural-swarm-god` skill** (`.agents/skills/neural-swarm-god/`): describe a problem, get a validated `swarm.yaml` with an agent per role, and launch it. Works with any coding agent that reads skills.
 - **Any ACP agent can join a swarm.** The first one is [neural-code](https://github.com/avbiswas/neural-code), a minimal coding agent built in an earlier video.
 - **Launch returns an ID.** The harness runs every agent and logs every event to SQLite (`runs/<id>/events.db`).
-- **Live web view**: one column per agent streaming its work, token counts, and the run's files as they're written.
+- **Live web view**: every run's agents, token budgets, transcripts and files as they're written, plus a timeline of tool calls and of which agent read whose work, with replay.
 
 ## Try it
 
@@ -23,5 +23,7 @@ uv run swarm.py up                          # supervisor + web view at http://lo
 uv run swarm.py launch control/swarm.yaml   # prints the run's ID and a link to follow it
 uv run swarm.py watch <id>                  # or follow it in the terminal
 ```
+
+Open http://localhost:8642 while `swarm.py up` is running to see every run; `#/run/<id>` goes straight to one (keys `1`–`9` jump to an agent, `Esc` back to the overview).
 
 `uv run validate.py control/swarm.yaml` checks a swarm file without launching it.

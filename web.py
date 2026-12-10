@@ -3,7 +3,7 @@
 Started by `swarm.py up`, next to the supervisor. Plain standard library: an
 HTTP server, and Server-Sent Events for the live stream.
 
-  /                                the page (web/index.html); #/run/<id> follows a run
+  /                                the page (web/index.html, app.js, style.css); #/run/<id> follows a run
   /api/runs                        every run and its state
   /api/runs/<id>/events            the run's events, live (SSE); reconnects pick up where they left off
   /api/runs/<id>/files             every file in the run folder, with size and last change
@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlparse
 ROOT = Path(__file__).resolve().parent
 RUNS = ROOT / "runs"
 PAGE = ROOT / "web" / "index.html"
+ASSETS = {"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
 MAX_FILE = 512 * 1024  # bigger files are cut; this is a viewer, not a download server
 
 
@@ -83,6 +84,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not parts:
                 return self.send(PAGE.read_bytes(), "text/html; charset=utf-8")
+            if len(parts) == 1 and parts[0] in ASSETS:
+                return self.send((PAGE.parent / parts[0]).read_bytes(), ASSETS[parts[0]])
             if parts == ["api", "runs"]:
                 runs = [run_info(p.name) for p in RUNS.glob("*/")] if RUNS.exists() else []
                 return self.send(json.dumps(sorted(runs, key=lambda r: -r["started"])))
