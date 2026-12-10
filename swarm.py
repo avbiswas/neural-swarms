@@ -10,7 +10,7 @@ If you are an agent: run `launch` and hand the user the ID. Never start the
 supervisor (`up`) yourself; the user runs it in their own terminal. `launch`
 starts no processes - it only writes a request file and returns.
 
-Why a supervisor? The God agent runs `launch` from inside its own sandbox (no
+Why a supervisor? The neural-swarm-god agent runs `launch` from inside its own sandbox (no
 network, writes only in the repo), and child processes inherit a sandbox. So
 `launch` only drops a request in control/requests/, and the supervisor - which
 you started, outside any sandbox - starts the harness for it.

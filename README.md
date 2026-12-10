@@ -1,12 +1,14 @@
 # neural-swarms
 
-A minimal harness that gives birth to swarms of coding agents. Describe a problem, and a "God" agent designs a team of agents for it; the harness runs them and records everything they do.
+A minimal harness that gives birth to swarms of coding agents. Describe a problem, and the `neural-swarm-god` agent designs a team of agents for it; the harness runs them and records everything they do.
+
+https://github.com/user-attachments/assets/5f95b473-6367-454c-9882-b6133133e41a
 
 > **Work in progress.** Being built step by step for a video on [Neural Breakdown with AVB](https://www.youtube.com/@avb_fj). The agents run side by side but can't share their work with each other yet, and token budgets aren't enforced yet.
 
 ## What works so far
 
-- **God agent skill** (`.agents/skills/god/`): describe a problem, get a validated `swarm.yaml` with an agent per role. Works with any coding agent that reads skills.
+- **The `neural-swarm-god` skill** (`.agents/skills/neural-swarm-god/`): describe a problem, get a validated `swarm.yaml` with an agent per role, and launch it. Works with any coding agent that reads skills.
 - **Any ACP agent can join a swarm.** The first one is [neural-code](https://github.com/avbiswas/neural-code), a minimal coding agent built in an earlier video.
 - **Launch returns an ID.** The harness runs every agent and logs every event to SQLite (`runs/<id>/events.db`).
 - **Live web view**: one column per agent streaming its work, token counts, and the run's files as they're written.

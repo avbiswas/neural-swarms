@@ -3,7 +3,7 @@
   uv run validate.py control/swarm.yaml [--max-agents 8] [--max-tokens 2000000]
 
 Prints OK, or one problem per line, so whoever wrote the file - you or the
-God agent - can fix it and run this again.
+neural-swarm-god agent - can fix it and run this again.
 """
 
 import argparse
