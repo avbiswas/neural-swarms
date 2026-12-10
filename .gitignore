@@ -1,1 +1,7 @@
 .DS_Store
+.venv/
+__pycache__/
+
+# written while swarms run
+control/
+runs/

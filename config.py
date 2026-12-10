@@ -1,0 +1,53 @@
+"""What a swarm is, written down.
+
+The God agent writes control/swarm.yaml in this shape; the harness will read
+it. Two parts:
+
+  agents  who is in the swarm: how to start each one, its model, its budget
+          and what it is told
+  swarm   how they connect: shared folders, teams, who talks to whom
+          (empty for now - it grows as the tutorial does)
+"""
+
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, Field, model_validator
+
+
+class AgentConfig(BaseModel):
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]*$")  # also a folder name later
+    command: list[str] = Field(min_length=1)  # starts an ACP agent: [neuralcode, --acp]
+    model: str
+    budget_tokens: int = Field(gt=0)
+    prompt: str | None = None  # what it is told first...
+    prompt_file: str | None = None  # ...or a file holding it (relative to the yaml)
+
+    @model_validator(mode="after")
+    def one_prompt(self):
+        if (self.prompt is None) == (self.prompt_file is None):
+            raise ValueError("give exactly one of prompt or prompt_file")
+        return self
+
+
+class SwarmSettings(BaseModel):
+    pass
+
+
+class SwarmConfig(BaseModel):
+    name: str
+    goal: str  # the problem, in the user's words
+    agents: list[AgentConfig] = Field(min_length=2)  # a swarm is more than one agent
+    swarm: SwarmSettings = SwarmSettings()
+
+
+class Caps(BaseModel):
+    """Set by you when the harness starts. The God agent can't raise them."""
+
+    max_agents: int = 8
+    max_total_tokens: int = 2_000_000
+
+
+def load(path):
+    """Read a swarm file. Raises pydantic.ValidationError if the shape is wrong."""
+    return SwarmConfig.model_validate(yaml.safe_load(Path(path).read_text()) or {})

@@ -1,0 +1,59 @@
+---
+name: god
+description: Design a swarm of AI agents for a problem the user describes. Use when the user wants a team or swarm of agents to work on something, or asks to set up, change or check control/swarm.yaml.
+---
+
+# God agent: design a swarm
+
+You turn a problem into a swarm: a few AI agents, each with its own role, that
+will work on it together. You don't run the swarm. You write its config, and
+the harness runs it.
+
+## Steps
+
+1. **Understand the problem.** If the goal is vague, ask the user at most 2-3
+   short questions (what "done" looks like, how big, any must-haves). If it's
+   clear, skip ahead.
+   **Models:** the user tells you which model ids to use. Copy them exactly,
+   character for character. Never invent, guess or "correct" an id. If the user
+   named no model, ask which one to use.
+2. **Design the agents.** At least 2. Give each a distinct role, so no two
+   agents do the same job. Prefer few, well-defined agents over many vague ones.
+3. **Write `control/swarm.yaml`** in the shape below. Long prompts go in
+   `control/prompts/<id>.md` and are referenced with `prompt_file`.
+4. **Validate** from the repo root, and fix what it reports until it prints OK:
+   ```
+   uv run validate.py control/swarm.yaml
+   ```
+5. **Show the user** a short table (id, role in a few words, budget) and the
+   total budget, and ask if they want changes. Nothing launches yet.
+
+## The file
+
+```yaml
+name: short-kebab-name
+goal: "The problem, in the user's words"
+agents:
+  - id: researcher                 # lowercase letters, digits, dashes; unique
+    command: [neuralcode, --acp]   # how to start the agent (an ACP agent over stdio)
+    model: <exact id from the user>
+    budget_tokens: 200000          # tokens it may use in total, prompts included
+    prompt: |                      # OR prompt_file: prompts/researcher.md (relative to the yaml)
+      You are the researcher on a team of agents working on ...
+swarm: {}                          # how agents connect: not defined yet, leave empty
+```
+
+## Writing agent prompts
+
+Each agent starts knowing only its prompt. Say in it:
+- who it is and what it is responsible for, and what it is NOT responsible for
+- the swarm's overall goal, and who the other agents are (by id and role)
+- what "done" means for its part
+
+## Budgets
+
+- A short task is 50k-200k tokens per agent; real coding work is 300k-1M.
+- The default caps are 8 agents and 2,000,000 tokens in total. The validator
+  rejects a file over them; don't work around a cap, tell the user instead.
+
+The schema lives in `config.py` if you need the details.

@@ -1,0 +1,3 @@
+{
+  "sandbox": {"write_paths": ["~/.cache/uv"]}
+}
