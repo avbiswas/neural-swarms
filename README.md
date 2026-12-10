@@ -1,5 +1,8 @@
 # neural-swarms
 
+
+Any coding agent can read the `neural-swarm-god` skill and launch a swarm!
+
 A minimal harness that gives birth to swarms of coding agents. Describe a problem, and the `neural-swarm-god` agent designs a team of agents for it; the harness runs them and records everything they do.
 
 https://github.com/user-attachments/assets/490cd51a-0541-4cf4-a768-75bd01db72d4
