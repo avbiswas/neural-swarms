@@ -19,10 +19,12 @@ Standard library only: MCP over stdio is JSON-RPC, one message per line.
 import argparse
 import json
 import sys
+import time
 import uuid
 from pathlib import Path
 
 MAX_BYTES = 4000  # one message; put anything longer in a file and send the path
+ASKED = {}  # teammate -> when we last asked them something (until status.json catches up)
 
 DESCRIPTION = """Send a message to a teammate (by id). It is delivered after your call returns; if they are idle it wakes them.
 
@@ -62,6 +64,23 @@ def send(args, call):
         return f"No teammate called {to!r}. Your teammates: {', '.join(t for t in args.team if t != args.me)}.", True
     if not text.strip():
         return "The message is empty.", True
+    try:  # the harness keeps this up to date: who is busy, who may message whom
+        status = json.loads(args.status.read_text())
+    except (OSError, ValueError):
+        status = {}
+    mine = status.get(args.me)
+    if mine and to not in mine.get("may_send", [to]) and to not in mine.get("may_reply", []):
+        allowed = ", ".join(mine.get("may_send", [])) or "nobody"
+        return (f"Not allowed: your policies don't let you start a conversation with {to}. You may start one with: "
+                f"{allowed}. You can also reply (once) to a message you got this turn, or to a request you haven't answered yet."), True
+    asking = bool(call.get("expect_reply")) and call.get("in_reply_to") is None
+    try:
+        seen = args.status.stat().st_mtime
+    except OSError:
+        seen = 0
+    if asking and mine is not None and (to in mine.get("waiting_on", []) or ASKED.get(to, 0) > seen):
+        return (f"You already asked {to} and are waiting for the answer. Don't ask again: END YOUR TURN now - "
+                f"you'll be woken when {to} answers. (To add something, send a note: expect_reply=false.)"), True
     if len(text.encode()) > MAX_BYTES:
         return f"Too long ({len(text.encode())} bytes, limit {MAX_BYTES}). Write it to a file and send the path.", True
 
@@ -72,13 +91,15 @@ def send(args, call):
     temp = args.outbox / f".{envelope['id']}.tmp"
     temp.write_text(json.dumps(envelope))
     temp.rename(args.outbox / f"{envelope['id']}.json")  # atomic: the harness sees all of it or nothing
+    if asking:
+        ASKED[to] = time.time()
     note = ""
-    try:  # the harness keeps this up to date: is the recipient working right now?
-        them = json.loads(args.status.read_text()).get(to, {})
-    except (OSError, ValueError):
-        them = {}
+    them = status.get(to, {})
     if them.get("state") == "busy":
         note += f" {to} is busy right now; it will read this when its current turn ends. Don't send it again."
+    elif them.get("state") == "dormant":
+        note += f" {to} hasn't started yet; this message starts it." if call.get("wake", True) is not False else (
+            f" {to} hasn't started yet, and a note doesn't start it.")
     elif them.get("state") in ("done", "failed"):
         note += f" {to} has {them['state']} and won't read it."
     if them.get("queued"):

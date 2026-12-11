@@ -39,7 +39,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from config import Caps, load
+from config import Caps, grants, load, starters
 from validate import validate
 
 ROOT = Path(__file__).resolve().parent
@@ -90,6 +90,8 @@ def launch(path, caps=None):
     # control/ can't change a run that already started. Every prompt also gets
     # told where things are - paths only exist once the run does.
     frozen = config.model_dump()
+    can = frozen["grants"] = grants(config)  # what each agent may actually do, expanded once
+    frozen["start"] = starters(config)
     for agent, spec in zip(config.agents, frozen["agents"]):
         if agent.prompt_file:
             spec["prompt"] = (path.parent / agent.prompt_file).read_text()
@@ -98,14 +100,19 @@ def launch(path, caps=None):
         (run / "agents" / agent.id).mkdir(parents=True)
         if Path(agent.command[0]).name == "neuralcode":
             # neural-code may write only inside its own folder; this lets it write the
-            # shared ones too (its permission check and its OS sandbox both read it).
-            # The file lives outside the agent's folder, so the agent can't edit it.
-            folders = [str(f) for f in shared]
+            # shared folders its policies allow (its permission check and its OS sandbox
+            # both read it). The file lives outside the agent's folder, so it can't edit it.
+            folders = [str(run / "shared" / name) for name in can[agent.id]["write"]]
             settings = run / "settings" / f"{agent.id}.json"
             settings.parent.mkdir(exist_ok=True)
             settings.write_text(json.dumps(
                 {"permissions": {"write_paths": folders}, "sandbox": {"write_paths": folders}}, indent=2))
-            spec["command"] = [*agent.command, "--settings", str(settings)]
+            # Its own neural-code home, inside the run: no skills, settings or sessions
+            # of yours leak in, and its sessions stay with the run. (Keys come in
+            # through the environment - see agent_env - and are never written here.)
+            home = run / "homes" / agent.id
+            home.mkdir(parents=True)
+            spec["command"] = [*agent.command, "--settings", str(settings), "--home", str(home)]
     (run / "swarm.json").write_text(json.dumps(frozen, indent=2))
 
     REQUESTS.mkdir(parents=True, exist_ok=True)
@@ -114,20 +121,33 @@ def launch(path, caps=None):
 
 
 def where_things_are(config, run, me):
-    """The part of every prompt the harness writes: whose folder is where."""
+    """The part of every prompt the harness writes: where things are, and who you may talk to."""
+    can, start = grants(config), starters(config)
+    others = [a.id for a in config.agents if a.id != me]
     lines = ["## Where things are (added by the harness)", "",
              f"You are `{me}`. Your folder is {run / 'agents' / me}/ - your working directory. Keep your own work there.",
-             "", "Your teammates, all working at the same time as you. You can read their folders, not write in them:"]
-    lines += [f"- `{a.id}`: {run / 'agents' / a.id}/" for a in config.agents if a.id != me]
+             "", "Your teammates. You can read their folders, not write in them:"]
+    lines += [f"- `{o}`: {run / 'agents' / o}/" for o in others]
     if config.swarm.shared:
-        lines += ["", "Shared folders - every agent can read and write them:"]
-        lines += [f"- {run / 'shared' / name}/" for name in config.swarm.shared]
-    lines += ["", "Everyone started when you did, so a teammate's file may not exist yet.",
-              "", "## Talking to teammates", "",
+        lines += ["", "Shared folders - everyone can read them:"]
+        lines += [f"- {run / 'shared' / name}/" + (" (you can write here)" if name in can[me]["write"] else " (read only for you)")
+                  for name in config.swarm.shared]
+    if len(start) == len(config.agents):
+        lines += ["", "Everyone started when you did, so a teammate's file may not exist yet."]
+    else:
+        asleep = [o for o in others if o not in start]
+        lines += ["", f"At the start only {', '.join(f'`{s}`' for s in start)} began working. The others "
+                  f"({', '.join(f'`{o}`' for o in asleep)}) start the first time someone messages them."]
+    may = can[me]["send"]
+    lines += ["", "## Talking to teammates", "",
               "Use the send_message tool. To wait for a teammate, END YOUR TURN: you'll be woken when a",
               "message arrives, in this same conversation. Don't poll, sleep or keep checking folders.",
               "When you need an answer, send with expect_reply=true. When you answer a message, set",
               "in_reply_to to its number. Say what you decided, why, and which file to read."]
+    if len(may) < len(others):
+        lines += ["", ("You may start a conversation with: " + ", ".join(f"`{m}`" for m in may) + ".") if may
+                  else "You don't start conversations.",
+                  "You can always reply to a teammate who messages you (once per message: in the turn you read it, or later for a request you haven't answered yet)."]
     return "\n".join(lines)
 
 
@@ -175,11 +195,51 @@ def up(port=8642):
 MAX_TURNS = 20  # turns per agent: the first one, then every wake-up
 TURN_TIMEOUT = 15 * 60  # seconds
 MAX_SENDS = 10  # messages per turn
+STARTUP_TIMEOUT = 120  # seconds to start a process and open its session
+GRACE = 10  # seconds an agent over budget gets to stop before it is killed
 
 
-def agent_env():
-    """Our environment minus our own virtualenv: an agent's `python` is the user's, not the harness's."""
-    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT")}
+def prices(models):
+    """$ per token for each model, from OpenRouter's public list. {} if it can't be had.
+
+    Asked by the harness when a run starts (launch may run in a sandbox with no network).
+    Only an estimate: real bills can differ (caching, provider routing)."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("https://openrouter.ai/api/v1/models", timeout=5) as answer:
+            listing = json.load(answer)["data"]
+    except Exception:  # noqa: BLE001 - no prices is fine, we just show tokens
+        return {}
+    found = {}
+    for model in listing:
+        if model["id"] in models:
+            p = model.get("pricing", {})
+            found[model["id"]] = {"prompt": float(p.get("prompt") or 0), "completion": float(p.get("completion") or 0),
+                                  "cached": float(p.get("input_cache_read") or p.get("prompt") or 0)}
+    return found
+
+
+def cost(usage, price):
+    """Dollars for neural-code's cumulative session usage, at one model's prices."""
+    if not usage or not price:
+        return 0.0
+    cached = usage.get("cached_tokens") or 0
+    return ((usage.get("prompt_tokens", 0) - cached) * price["prompt"] + cached * price["cached"]
+            + usage.get("completion_tokens", 0) * price["completion"])
+
+
+def agent_env(keys=False):
+    """Our environment minus our own virtualenv (an agent's `python` is the user's, not the
+    harness's). For neural-code, also its keys from your own home, since each agent gets an empty one."""
+    env_file = Path(os.environ.get("NEURALCODE_HOME", Path.home() / ".agents")).expanduser() / "env"
+    from_file = {}
+    if keys and env_file.is_file():
+        for line in env_file.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                key, value = line.split("=", 1)
+                from_file[key.strip()] = value.strip()
+    env = {**from_file, **{k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT")}}
     ours = str(ROOT / ".venv")
     env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if not p.startswith(ours))
     return env
@@ -206,17 +266,25 @@ class Agent:
         self.line = ""  # text that hasn't reached a newline yet
         self.tokens = 0
         # the post office's view of it
-        self.state = "starting"  # -> idle <-> busy, and finally done or failed
+        self.state = "starting"  # or dormant (not started yet) -> idle <-> busy, and finally done or failed
         self.inbox = []  # delivered, not yet shown to the agent
         self.turns = 0
-        self.handling = []  # requests (expect_reply) shown to it in this turn
+        self.handling = []  # requests (expect_reply) shown to it and not yet settled: it owes replies
+        self.may_reply = {}  # message id -> sender: what it may answer this turn, each once
         self.sends = 0  # messages sent in this turn
+        # budget: tokens are neural-code's session totals (prompt + completion), across every turn
+        self.budget = spec.get("budget_tokens") or 0
+        self.price = None  # $ per token, if known
+        self.usage = {}
+        self.cost = 0.0
+        self.warned = self.exhausted = False
+        self.on_tokens = lambda: None  # the post office checks the budget on every update
 
     async def open(self):
         command = [arg.replace("{model}", self.spec["model"]) for arg in self.spec["command"]]
         self.proc = await asyncio.create_subprocess_exec(
             *command, cwd=self.cwd,
-            env={**agent_env(), "MODEL": self.spec["model"]},
+            env={**agent_env(keys=Path(command[0]).name == "neuralcode"), "MODEL": self.spec["model"]},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
             limit=16 * 1024 * 1024,  # one JSON message per line, and tool output can be big
         )
@@ -253,6 +321,15 @@ class Agent:
         return await future
 
     async def read(self):
+        try:
+            await self.read_lines()
+        finally:  # however reading ends, nobody waits forever for an answer
+            for future in self.pending.values():
+                if not future.done():
+                    future.set_exception(RuntimeError("agent exited"))
+            self.pending.clear()
+
+    async def read_lines(self):
         async for raw in self.proc.stdout:
             message = json.loads(raw)
             if "method" not in message:  # an answer to one of our requests
@@ -270,8 +347,6 @@ class Agent:
                     decision="deny")
                 self.send({"id": message["id"], "result": {
                     "outcome": {"outcome": "selected", "optionId": "reject_once"}}})
-        for future in self.pending.values():  # the agent died mid-request
-            future.set_exception(RuntimeError("agent exited"))
 
     def on_update(self, update):
         kind = update["sessionUpdate"]
@@ -294,7 +369,10 @@ class Agent:
             meta = update.get("_meta", {}).get("neuralcode", {})
             session = meta.get("session_usage") or {}
             self.tokens = (session.get("prompt_tokens") or 0) + (session.get("completion_tokens") or 0) or self.tokens
-            log(self.db, self.id, "usage", used=update.get("used"), session=meta.get("session_usage"))
+            self.usage, self.cost = session or self.usage, cost(session, self.price) if session else self.cost
+            log(self.db, self.id, "usage", used=update.get("used"), session=meta.get("session_usage"),
+                cost=round(self.cost, 6))
+            self.on_tokens()
 
     def flush(self):
         if self.line.strip():
@@ -313,12 +391,28 @@ class PostOffice:
     A message sent with expect_reply is a request: the sender is owed exactly
     one answer - the reply, a receipt ("ended its turn without replying"),
     or a failure. Those answers never ask for anything back, so they can't loop.
+
+    Who may message whom comes from the swarm's policies (expanded at launch
+    into swarm.json "grants"). On top of that, every message shown to an agent
+    may be answered once - like a stateful firewall letting the reply back in.
+    A note, in the turn it's read; a request, until it's answered. An agent that
+    ends its turn without answering is reported to the asker (a receipt) - unless
+    it is waiting on someone itself, so A asks B, B asks C, C answers, B answers A. Agents not in swarm.start stay dormant: no process, no
+    session, until their first message.
     """
 
-    def __init__(self, run, swarm, db):
+    def __init__(self, run, swarm, db, price_list=None):
         self.db = db
         team = [spec["id"] for spec in swarm["agents"]]
         self.agents = {spec["id"]: Agent(spec, run, db, team) for spec in swarm["agents"]}
+        everyone = {i: {"send": [t for t in team if t != i], "write": []} for i in team}
+        self.grants = swarm["grants"] if "grants" in swarm else everyone  # runs from before policies: everyone
+        self.start = swarm.get("start") or team
+        for agent in self.agents.values():
+            agent.price = (price_list or {}).get(agent.spec["model"])
+            agent.on_tokens = lambda agent=agent: self.check_budget(agent)
+            if agent.id not in self.start:
+                agent.state = "dormant"
         self.requests = {}  # message id -> (from, to): answers still owed
         self.changed = asyncio.Event()
         self.turns = set()  # running turn tasks
@@ -339,47 +433,76 @@ class PostOffice:
     def accept(self, sender, envelope):
         to = envelope.get("to")
         reason = (
+            "sent after it was stopped" if sender.state == "failed" else
+            "sent after its budget ran out" if sender.exhausted else
             "no such teammate" if to not in self.agents else
             "can't message yourself" if to == sender.id else
             "empty" if not str(envelope.get("text") or "").strip() else
             f"more than {MAX_SENDS} messages in one turn" if sender.sends >= MAX_SENDS else None)
+        if not reason and self.db.execute("select 1 from messages where sender = ? and client_id = ?",
+                                          (sender.id, envelope.get("id"))).fetchone():
+            return  # seen it already
+        may_start = not reason and to in self.grants[sender.id]["send"]
+        answering = None
+        if not reason:
+            answering, reason = self.reply_to(sender, to, envelope.get("in_reply_to"), may_start)
+        if not reason and answering is None and not may_start:
+            reason = f"{sender.id}'s policies don't let it start a conversation with {to}"
         if reason:
             log(self.db, sender.id, "message_rejected", to=to, reason=reason)
             return
-        try:
-            cur = self.db.execute(
-                "insert into messages (ts, sender, recipient, client_id, text, expect_reply, in_reply_to)"
-                " values (?, ?, ?, ?, ?, ?, ?)",
-                (time.time(), sender.id, to, envelope.get("id"), envelope["text"],
-                 bool(envelope.get("expect_reply")), envelope.get("in_reply_to")))
-        except sqlite3.IntegrityError:
-            return  # seen it already
+        if answering is not None:
+            del sender.may_reply[answering]  # one reply per message
+        # A reply-only agent can answer, but not ask back: that would be starting a conversation.
+        ask = bool(envelope.get("expect_reply")) and (may_start or answering is None)
+        cur = self.db.execute(
+            "insert into messages (ts, sender, recipient, client_id, text, expect_reply, in_reply_to)"
+            " values (?, ?, ?, ?, ?, ?, ?)",
+            (time.time(), sender.id, to, envelope.get("id"), envelope["text"], ask, answering))
         sender.sends += 1
         message = {"id": cur.lastrowid, "from": sender.id, "to": to, "text": envelope["text"],
-                   "expect_reply": bool(envelope.get("expect_reply")), "kind": "message",
-                   "in_reply_to": self.answers(sender.id, to, envelope.get("in_reply_to"))}
+                   "expect_reply": ask, "kind": "message", "in_reply_to": answering}
         # Don't wake them: only for a note nobody has to act on. A request, or a
-        # reply to someone waiting, always wakes.
-        message["wake"] = envelope.get("wake", True) is not False or message["expect_reply"] or bool(message["in_reply_to"])
+        # reply, always wakes.
+        message["wake"] = envelope.get("wake", True) is not False or ask or answering is not None
         log(self.db, sender.id, "message", msg=message["id"], to=to, text=message["text"],
-            expect_reply=message["expect_reply"], in_reply_to=message["in_reply_to"], wake=message["wake"])
-        if message["in_reply_to"]:
-            self.requests.pop(message["in_reply_to"])
-            log(self.db, to, "completion", request=message["in_reply_to"], by=sender.id, how="reply",
-                message=message["id"])
-        if message["expect_reply"]:
+            expect_reply=ask, in_reply_to=answering, wake=message["wake"])
+        settles = [answering] if answering is not None else []
+        if answering is not None and envelope.get("in_reply_to") is None:
+            settles += [r for r in sender.handling if r != answering and self.requests.get(r) == (to, sender.id)]
+        for request in settles:
+            if self.requests.get(request) == (to, sender.id):
+                self.requests.pop(request)
+                sender.may_reply.pop(request, None)
+                log(self.db, to, "completion", request=request, by=sender.id, how="reply", message=message["id"])
+        if ask:
             self.requests[message["id"]] = (sender.id, to)
         self.deliver(message)
+        if ask or settles:
+            self.publish()  # who is waiting on whom changed
 
-    def answers(self, sender, to, said):
-        """Which open request of `to`'s this message answers, if any.
+    def reply_to(self, sender, to, said, may_start):
+        """Which message this one answers: one shown to `sender` this turn, or a request it still owes.
 
-        In the turn that shows B a request from A, B's next message to A is the
-        reply, whether or not B remembered to say in_reply_to."""
-        if said in self.requests and self.requests[said] == (to, sender):
-            return said
-        handling = self.agents[sender].handling
-        return next((r for r in handling if self.requests.get(r) == (to, sender)), None)
+        Returns (message id or None, reason to refuse or None). The same answer
+        decides both whether a reply-only agent may send it and which request it
+        settles. Without in_reply_to, it is inferred only when there's no doubt."""
+        rights = sender.may_reply  # message id -> who sent it
+        if said is not None:
+            if rights.get(said) == to:
+                return said, None
+            if may_start:
+                return None, None  # an old or wrong number: still a message, just not a reply
+            return None, f"[{said}] isn't a message from {to} that {sender.id} can still answer"
+        mine = [m for m, frm in rights.items() if frm == to]
+        asked = [m for m in mine if self.requests.get(m) == (to, sender.id)]
+        if len(mine) == 1:
+            return mine[0], None
+        if asked:
+            return min(asked), None  # several requests from them: a reply with no number answers them all
+        if mine and not may_start:
+            return None, f"several messages from {to} this turn: say which one with in_reply_to"
+        return None, None
 
     def deliver(self, message):
         recipient = self.agents[message["to"]]
@@ -397,17 +520,47 @@ class PostOffice:
         asker, asked = self.requests.pop(request)
         log(self.db, asker, "completion", request=request, by=asked, how=how, why=why)
         notice = {"id": None, "from": asked, "to": asker, "kind": how, "request": request, "text": why, "wake": True}
+        self.publish()
         if self.agents[asker].state not in ("done", "failed"):
             self.agents[asker].inbox.append(notice)
             self.changed.set()
 
     def publish(self):
         """Write who is busy, for mailbox.py to tell senders. Renamed into place: never half-written."""
-        status = {a.id: {"state": a.state, "queued": len(a.inbox)} for a in self.agents.values()}
+        status = {a.id: {"state": a.state, "queued": len(a.inbox), "may_send": self.grants[a.id]["send"],
+                         "may_reply": sorted(set(a.may_reply.values())),
+                         "waiting_on": sorted({to for asker, to in self.requests.values() if asker == a.id})}
+                  for a in self.agents.values()}
         path = next(iter(self.agents.values())).status
         temp = path.with_suffix(".tmp")
         temp.write_text(json.dumps(status))
         temp.replace(path)
+
+    # ---- budgets
+
+    def check_budget(self, agent):
+        """Called on every usage update. At 80%: a warning in its next prompt. At 100%: stop it."""
+        if not agent.budget or agent.exhausted:
+            return
+        if agent.tokens >= agent.budget:
+            self.collect(agent)  # what it sent before running out still goes...
+            agent.exhausted = True  # ...anything after is refused (see accept)
+            log(self.db, agent.id, "budget_exhausted", tokens=agent.tokens, budget=agent.budget)
+            if agent.state == "busy" and getattr(agent, "session", None):
+                agent.send({"method": "session/cancel", "params": {"sessionId": agent.session}})
+                proc = agent.proc
+                asyncio.get_running_loop().call_later(GRACE, lambda: proc.returncode is None and proc.kill())
+        elif not agent.warned and agent.tokens >= 0.8 * agent.budget:
+            agent.warned = True
+            log(self.db, agent.id, "budget_warning", tokens=agent.tokens, budget=agent.budget)
+
+    def budget_line(self, agent):
+        if not agent.budget:
+            return []
+        line = f"Budget: {agent.tokens:,} of {agent.budget:,} tokens used ({100 * agent.tokens // agent.budget}%)."
+        if agent.warned:
+            line += " You're close to your limit: finish your part now, or hand it off, before you are stopped."
+        return [line]
 
     # ---- turns
 
@@ -425,17 +578,27 @@ class PostOffice:
             else:
                 lines.append(f"· your [{m['request']}] to {m['from']} failed: {m['text']}.")
             lines.append("")
-        owed = [f"[{r}] {to}" for r, (asker, to) in self.requests.items() if asker == agent.id]
+        waiting = [f"[{r}] {to}" for r, (asker, to) in self.requests.items() if asker == agent.id]
+        if waiting:
+            lines += ["Still waiting on replies to: " + ", ".join(waiting), ""]
+        new = {m["id"] for m in batch}
+        owed = [f"[{r}] {self.requests[r][0]}" for r in agent.handling if r in self.requests and r not in new]
         if owed:
-            lines += ["Still waiting on replies to: " + ", ".join(owed), ""]
+            lines += ["You still owe a reply to: " + ", ".join(owed) + " (use in_reply_to)", ""]
+        lines += self.budget_line(agent)
         lines.append("Continue your work. If you need more input from a teammate, end your turn.")
         return "\n".join(lines)
 
     def start_turn(self, agent, text, batch):
         agent.state, agent.sends = "busy", 0
-        self.publish()
         agent.turns += 1
-        agent.handling = [m["id"] for m in batch if m["kind"] == "message" and m["expect_reply"]]
+        # Requests it still owes from earlier turns stay answerable: it may have asked
+        # someone else first (A asks B, B asks C, C answers, B answers A).
+        agent.handling = [r for r in agent.handling if r in self.requests] + [
+            m["id"] for m in batch if m["kind"] == "message" and m["expect_reply"]]
+        agent.may_reply = {r: self.requests[r][0] for r in agent.handling if r in self.requests}
+        agent.may_reply |= {m["id"]: m["from"] for m in batch if m["kind"] == "message"}
+        self.publish()
         log(self.db, agent.id, "turn_start", turn=agent.turns,
             messages=[m["id"] for m in batch if m["id"]], notices=[m["request"] for m in batch if not m["id"]])
         task = asyncio.create_task(self.turn(agent, text))
@@ -443,25 +606,40 @@ class PostOffice:
         task.add_done_callback(self.turns.discard)
 
     async def turn(self, agent, text):
+        why = None
         try:
             result = await asyncio.wait_for(agent.prompt(text), TURN_TIMEOUT)
         except Exception as failure:  # noqa: BLE001 - one broken agent doesn't end the swarm
             agent.flush()
             why = "timed out" if isinstance(failure, TimeoutError) else f"{type(failure).__name__}: {failure}"
-            self.collect(agent)  # what it sent before failing still counts
-            self.fail(agent, why)
+        self.collect(agent)  # what it sent before the turn ended counts - before anything else
+        if agent.exhausted:
+            why = f"out of budget ({agent.tokens:,} of {agent.budget:,} tokens)"
+        if why:
+            self.fail(agent, why)  # fails every request still owed by it
         else:
-            self.collect(agent)  # sends made just before the turn ended: before anything else
-            log(self.db, agent.id, "turn_end", turn=agent.turns, stop=result.get("stopReason"), tokens=agent.tokens)
+            log(self.db, agent.id, "turn_end", turn=agent.turns, stop=result.get("stopReason"), tokens=agent.tokens,
+                cost=round(agent.cost, 6))
+            # A request it hasn't answered: if it is waiting on someone itself, it's
+            # probably finding out - the request stays open. If not, the asker is told.
+            # Unread mail counts too: an answer may have come in during this turn.
+            waiting = bool(agent.inbox) or any(asker == agent.id for asker, _ in self.requests.values())
             for request in agent.handling:
-                if request in self.requests:
+                if request in self.requests and not waiting:
                     self.complete(request, "receipt", f"{agent.id} ended its turn without replying")
+            agent.handling = [r for r in agent.handling if r in self.requests]
             agent.state = "idle"
-        agent.handling = []
+        agent.may_reply = {}  # notes are answerable in the turn they're seen; owed requests carry over
+        if agent.state == "failed":
+            agent.handling = []
         self.changed.set()
 
     def fail(self, agent, why):
+        if agent.state == "failed":
+            return
         agent.state = "failed"
+        if getattr(agent, "proc", None) and agent.proc.returncode is None:
+            asyncio.get_running_loop().call_later(GRACE, lambda p=agent.proc: p.returncode is None and p.kill())
         log(self.db, agent.id, "agent_error", error=why)
         for request, (_, asked) in list(self.requests.items()):
             if asked == agent.id:
@@ -474,17 +652,23 @@ class PostOffice:
         async def open_one(agent):
             log(self.db, agent.id, "agent_start", model=agent.spec["model"], command=agent.spec["command"])
             try:
-                await agent.open()
+                await asyncio.wait_for(agent.open(), STARTUP_TIMEOUT)
             except Exception as failure:  # noqa: BLE001
-                self.fail(agent, f"{type(failure).__name__}: {failure}")
+                self.fail(agent, f"didn't start: {type(failure).__name__}: {failure}")
             else:
-                self.start_turn(agent, agent.spec["prompt"], [])
+                self.start_turn(agent, agent.spec["prompt"] + "\n\n" + "\n".join(self.budget_line(agent)), [])
 
-        await asyncio.gather(*(open_one(a) for a in self.agents.values()))
+        await asyncio.gather(*(open_one(a) for a in self.agents.values() if a.id in self.start))
         while True:
             for agent in self.agents.values():
                 self.collect(agent)
             for agent in self.agents.values():
+                if agent.state == "dormant" and any(m["wake"] for m in agent.inbox):
+                    batch, agent.inbox = agent.inbox, []
+                    agent.state = "starting"
+                    task = asyncio.create_task(self.first_wake(agent, batch))
+                    self.turns.add(task)
+                    task.add_done_callback(self.turns.discard)
                 if agent.state == "idle" and any(m["wake"] for m in agent.inbox):
                     if agent.turns >= MAX_TURNS:
                         self.fail(agent, f"reached {MAX_TURNS} turns")
@@ -492,7 +676,7 @@ class PostOffice:
                     batch, agent.inbox = agent.inbox, []
                     self.start_turn(agent, self.wake_text(agent, batch), batch)
             busy = any(a.state in ("starting", "busy") for a in self.agents.values())
-            mail = any(m["wake"] for a in self.agents.values() if a.state == "idle" for m in a.inbox)
+            mail = any(m["wake"] for a in self.agents.values() if a.state in ("idle", "dormant") for m in a.inbox)
             if not busy and not mail and not any(any(a.outbox.glob("*.json")) for a in self.agents.values()):
                 return  # quiescent: nobody working, nothing to deliver
             self.publish()
@@ -502,6 +686,17 @@ class PostOffice:
             except TimeoutError:
                 pass
 
+    async def first_wake(self, agent, batch):
+        """A dormant agent's first mail: start it, and give it its role and the mail together."""
+        log(self.db, agent.id, "agent_start", model=agent.spec["model"], command=agent.spec["command"])
+        try:
+            await asyncio.wait_for(agent.open(), STARTUP_TIMEOUT)
+            self.start_turn(agent, agent.spec["prompt"] + "\n\n" + self.wake_text(agent, batch), batch)
+        except Exception as failure:  # noqa: BLE001 - whatever breaks, it must not stay "starting"
+            agent.inbox = batch + agent.inbox
+            self.fail(agent, f"didn't start: {type(failure).__name__}: {failure}")
+            self.changed.set()
+
     async def close(self):
         for agent in self.agents.values():
             if agent.inbox:
@@ -509,9 +704,13 @@ class PostOffice:
         for task in self.turns:
             task.cancel()
         for agent in self.agents.values():
-            if agent.state != "failed":
+            if agent.state == "dormant":
+                log(self.db, agent.id, "agent_done", stop="never started", turns=0, tokens=0)
                 agent.state = "done"
-                log(self.db, agent.id, "agent_done", stop="quiescent", turns=agent.turns, tokens=agent.tokens)
+            elif agent.state != "failed":
+                agent.state = "done"
+                log(self.db, agent.id, "agent_done", stop="quiescent", turns=agent.turns, tokens=agent.tokens,
+                    cost=round(agent.cost, 6))
             await agent.close()
         self.publish()
 
@@ -524,7 +723,9 @@ async def run_swarm(run_id):
     log(db, None, "run_start", name=swarm["name"], goal=swarm["goal"],
         agents=[a["id"] for a in swarm["agents"]])
 
-    office = PostOffice(run, swarm, db)
+    price_list = prices({a["model"] for a in swarm["agents"]})
+    log(db, None, "prices", models=price_list)
+    office = PostOffice(run, swarm, db, price_list)
     main = asyncio.create_task(office.run())
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main.cancel)
     stopped = False
@@ -536,7 +737,9 @@ async def run_swarm(run_id):
     for agent in office.agents.values():  # anything still alive after a stop
         if getattr(agent, "proc", None) and agent.proc.returncode is None:
             agent.proc.kill()
-    log(db, None, "run_done", stopped=stopped, outcome="stopped" if stopped else "quiescent")
+    spent = sum(a.cost for a in office.agents.values())
+    log(db, None, "run_done", stopped=stopped, outcome="stopped" if stopped else "quiescent",
+        tokens=sum(a.tokens for a in office.agents.values()), cost=round(spent, 6))
 
 
 # ---------------------------------------------------------------- views
@@ -611,6 +814,10 @@ def describe(type_, data):
     if type_ == "turn_start" and data["turn"] > 1:
         woke = ", ".join(f"[{m}]" for m in data["messages"]) or "a notice"
         return f"\033[1m⏰ woken by {woke} (turn {data['turn']})\033[0m"
+    if type_ == "budget_warning":
+        return f"\033[33m⚠ 80% of budget ({data['tokens']:,} of {data['budget']:,} tokens)\033[0m"
+    if type_ == "budget_exhausted":
+        return f"\033[31m■ out of budget ({data['tokens']:,} of {data['budget']:,} tokens) - stopped\033[0m"
     if type_ == "turn_end":
         return f"\033[2m… ended turn {data['turn']} · {data['tokens'] or 0:,} tokens · sleeping\033[0m"
     if type_ == "agent_done":
@@ -618,7 +825,8 @@ def describe(type_, data):
     if type_ == "agent_error":
         return f"\033[31merror: {data['error']}\033[0m"
     if type_ == "run_done":
-        return "stopped" if data["stopped"] else "quiescent: nobody working, no mail left"
+        spent = f" · {data.get('tokens', 0):,} tokens · ${data['cost']:.3f}" if data.get("cost") else ""
+        return ("stopped" if data["stopped"] else "quiescent: nobody working, no mail left") + spent
     return None
 
 

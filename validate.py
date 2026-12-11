@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from config import Caps, SwarmConfig, load
+from config import Caps, SwarmConfig, grants, load, starters
 
 
 def validate(config: SwarmConfig, caps: Caps, base: Path = Path(".")) -> list[str]:
@@ -41,6 +41,55 @@ def validate(config: SwarmConfig, caps: Caps, base: Path = Path(".")) -> list[st
         if agent.prompt_file and not (base / agent.prompt_file).is_file():
             problems.append(f"{agent.id}: prompt_file {agent.prompt_file} does not exist")
 
+    problems += check_links(config)
+    return problems
+
+
+def check_links(config: SwarmConfig) -> list[str]:
+    """start and policies: every name exists, and every agent can be reached."""
+    problems = []
+    ids = {a.id for a in config.agents}
+    for name in config.swarm.start or []:
+        if name not in ids:
+            problems.append(f"swarm.start: no agent called '{name}'")
+    for name, n in Counter(config.swarm.start or []).items():
+        if n > 1:
+            problems.append(f"swarm.start: '{name}' is listed {n} times")
+
+    if config.policies is None:
+        for agent in config.agents:
+            if agent.policies is not None:
+                problems.append(f"{agent.id}: has policies, but there is no top-level 'policies:' section")
+    else:
+        # Once policies exist, nobody gets permissions by default: each agent says what it has.
+        for agent in config.agents:
+            if agent.policies is None:
+                problems.append(f"{agent.id}: no 'policies:' (use [] for: own folder only, replies only)")
+            for name in agent.policies or []:
+                if name not in config.policies:
+                    problems.append(f"{agent.id}: no policy called '{name}'")
+                elif set(config.policies[name].send) == {agent.id}:
+                    problems.append(f"{agent.id}: policy '{name}' lets it message only itself")
+        for name, policy in config.policies.items():
+            for target in policy.send:
+                if target != "*" and target not in ids:
+                    problems.append(f"policy '{name}': send names no agent called '{target}'")
+            for folder in policy.write:
+                if folder not in config.swarm.shared:
+                    problems.append(f"policy '{name}': write names '{folder}', which is not in swarm.shared")
+
+    # Who can be woken: start from t=0 and follow who may message whom. Replies
+    # don't count - a reply only goes back to someone who is already running.
+    can = grants(config)
+    reached, todo = set(), [i for i in starters(config) if i in ids]
+    while todo:
+        agent = todo.pop()
+        if agent not in reached:
+            reached.add(agent)
+            todo += can[agent]["send"]
+    for agent in config.agents:
+        if agent.id not in reached:
+            problems.append(f"{agent.id}: never runs - it isn't in swarm.start and no running agent may message it")
     return problems
 
 

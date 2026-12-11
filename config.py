@@ -1,13 +1,18 @@
 """What a swarm is, written down.
 
 The neural-swarm-god agent writes control/swarm.yaml in this shape; the harness will read
-it. Two parts:
+it. Three parts:
 
-  agents  who is in the swarm: how to start each one, its model, its budget
-          and what it is told
-  swarm   how they connect: folders they all share. Every agent can also
-          message every other one (send_message); who may talk to whom
-          comes later
+  agents    who is in the swarm: how to start each one, its model, its budget,
+            what it is told, and which policies it has
+  swarm     how they connect: folders they share, and who starts at t=0
+  policies  named permissions, attached to agents: who an agent may start a
+            conversation with (send) and which shared folders it may write
+
+With no policies anywhere, every agent may message every other one and write
+every shared folder. Once there are policies, every agent lists its own, and
+gets only what they grant (plus its own folder, and replies to whoever
+messaged it).
 """
 
 from pathlib import Path
@@ -30,6 +35,7 @@ class AgentConfig(Strict):
     budget_tokens: int = Field(gt=0)
     prompt: str | None = None  # what it is told first...
     prompt_file: str | None = None  # ...or a file holding it (relative to the yaml)
+    policies: list[Name] | None = None  # names from the top-level policies
 
     @model_validator(mode="after")
     def one_prompt(self):
@@ -39,7 +45,13 @@ class AgentConfig(Strict):
 
 
 class SwarmSettings(Strict):
-    shared: list[Name] = []  # folders every agent can read and write: runs/<id>/shared/<name>/
+    shared: list[Name] = []  # folders every agent can read (and write, unless policies say otherwise)
+    start: list[Name] | None = Field(None, min_length=1)  # who gets a prompt at t=0; default: everyone
+
+
+class Policy(Strict):
+    send: list[str] = []  # agent ids it may start a conversation with, or "*" for everyone
+    write: list[Name] = []  # shared folders it may write
 
 
 class SwarmConfig(Strict):
@@ -47,6 +59,7 @@ class SwarmConfig(Strict):
     goal: str  # the problem, in the user's words
     agents: list[AgentConfig] = Field(min_length=2)  # a swarm is more than one agent
     swarm: SwarmSettings = SwarmSettings()
+    policies: dict[Name, Policy] | None = None
 
 
 class Caps(BaseModel):
@@ -54,6 +67,32 @@ class Caps(BaseModel):
 
     max_agents: int = 8
     max_total_tokens: int = 2_000_000
+
+
+def grants(config):
+    """What each agent may actually do: {id: {"send": [ids], "write": [folders]}}.
+
+    The one place policies are expanded - the validator, the prompts, the
+    sandbox settings and the post office all use this. Unknown names are
+    skipped here; validate() reports them."""
+    ids = [a.id for a in config.agents]
+    out = {}
+    for agent in config.agents:
+        if config.policies is None:  # no policies: everyone, everywhere
+            out[agent.id] = {"send": [i for i in ids if i != agent.id], "write": list(config.swarm.shared)}
+            continue
+        send, write = set(), set()
+        for name in agent.policies or []:
+            policy = config.policies.get(name)
+            if policy:
+                send |= {i for i in ids if i != agent.id and ("*" in policy.send or i in policy.send)}
+                write |= set(policy.write)
+        out[agent.id] = {"send": [i for i in ids if i in send], "write": [f for f in config.swarm.shared if f in write]}
+    return out
+
+
+def starters(config):
+    return config.swarm.start or [a.id for a in config.agents]
 
 
 def load(path):

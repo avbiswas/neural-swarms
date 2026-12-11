@@ -272,3 +272,8 @@ blockquote.mail { margin: 6px 0 2px; padding: 4px 0 4px 12px; border-left: 2px s
 .mail-in { margin-top: 6px; }
 .faded .arc { stroke-opacity: .16; stroke-width: 1; }
 .faded circle { opacity: .25; }
+.state.dormant::before, .state.never::before { background: transparent; border: 1px dashed var(--faint); }
+.reject { stroke: var(--bad); stroke-width: 2.2; fill: none; }
+.tl-legend .rj { color: var(--bad); }
+.cut { stroke: var(--bad); stroke-width: 2.5; }
+.tl-legend .cutk { width: 3px; height: 12px; background: var(--bad); }

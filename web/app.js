@@ -29,9 +29,9 @@ function agentFor(name) {
     const i = S.order.length;
     S.order.push(name);
     S.agents[name] = { name, i, color: COLORS[i % COLORS.length], model: spec.model || "", budget: spec.budget_tokens || 0,
-      prompt: spec.prompt || "", role: roleOf(spec.prompt || ""), state: "waiting", tokens: 0, tools: 0, failed: 0,
+      prompt: spec.prompt || "", role: roleOf(spec.prompt || ""), state: S.swarm?.start && !S.swarm.start.includes(name) ? "dormant" : "waiting", tokens: 0, tools: 0, failed: 0,
       events: [], calls: {}, usage: [], acts: [], now: "", lastText: [], start: null, end: null,
-      turns: 0, sleeps: [] };  // sleeps: [from, to|null] - idle between turns, waiting for mail
+      turns: 0, sleeps: [], rejects: [], cost: 0, cut: null };  // sleeps: [from, to|null] - idle between turns, waiting for mail
   }
   return S.agents[name];
 }
@@ -120,12 +120,14 @@ function onEvent(e) {
       if (e.status === "failed") a.failed++;
       break;
     }
-    case "usage": if (e.session) { a.tokens = (e.session.prompt_tokens || 0) + (e.session.completion_tokens || 0); a.usage.push([e.ts, a.tokens]); } break;
+    case "usage": if (e.session) { a.tokens = (e.session.prompt_tokens || 0) + (e.session.completion_tokens || 0); a.usage.push([e.ts, a.tokens]); } if (e.cost != null) a.cost = e.cost; break;
+    case "budget_warning": a.acts.push({ ts: e.ts, id: e.id, label: "⚠ 80% of budget" }); break;
+    case "budget_exhausted": a.cut = e.ts; a.acts.push({ ts: e.ts, id: e.id, label: "■ out of budget" }); break;
     case "turn_start": {
       a.turns = e.turn; a.state = "running";
       const z = a.sleeps.at(-1); if (z && z[1] == null) z[1] = e.ts;
+      for (const id of e.messages || []) { const m = S.msgs[id]; if (m) m.woke = m.woke ?? e.ts; }
       if (e.turn > 1) {
-        for (const id of e.messages || []) { const m = S.msgs[id]; if (m) m.woke = m.woke ?? e.ts; }
         a.now = "woken by " + ((e.messages || []).map((m) => `[${m}]`).join(", ") || "a notice");
         a.acts.push({ ts: e.ts, id: e.id, label: "⏰ " + a.now });
       }
@@ -138,8 +140,9 @@ function onEvent(e) {
       break;
     }
     case "agent_done": { const z = a.sleeps.at(-1); if (z && z[1] == null) z[1] = e.ts; }
-      a.state = "done"; a.end = e.ts; if (e.tokens) { a.tokens = e.tokens; a.usage.push([e.ts, a.tokens]); } a.now = "finished"; break;
+      a.state = e.stop === "never started" ? "never started" : "done"; a.end = a.start ? e.ts : null; if (e.tokens) { a.tokens = e.tokens; a.usage.push([e.ts, a.tokens]); } a.now = "finished"; break;
     case "agent_error": a.state = "error"; a.end = e.ts; a.now = e.error; break;
+    case "message_rejected": a.rejects.push({ ts: e.ts, why: e.reason || "refused" }); a.acts.push({ ts: e.ts, id: e.id, label: `✗ not allowed → ${e.to}` }); break;
   }
   if (S.view?.kind === "agent" && S.view.name === a.name) appendEvent(S.view.ctx, e);
   touch();
@@ -235,6 +238,7 @@ function drawVitals() {
     (S.view?.kind === "file" ? `<span class="sep">/</span><span class="here">${esc(S.view.path)}</span>` : "");
   $("vitals").innerHTML = `<span class="state ${state}">${state}</span><span><b>${clock(secs)}</b></span>
     <span><b>${list.length}</b> agents</span>
+    ${list.some((a) => a.cost) ? `<span><b>${"$" + list.reduce((s, a) => s + a.cost, 0).toFixed(3)}</b></span>` : ""}
     <span>${bar(tokens, budget, "var(--text)", 18)}</span>`;
 }
 
@@ -270,7 +274,7 @@ async function refreshFiles() {
   try { S.files = await (await fetch(`/api/runs/${enc(S.runId)}/files`)).json(); } catch { return; }
   const groups = new Map();
   for (const f of S.files) {
-    if (/\/\.(agents|outbox)\//.test(f.path)) continue;  // harness plumbing: settings, unsent mail
+    if (/\/\.(agents|outbox)\//.test(f.path) || /^(homes|settings)\//.test(f.path)) continue;  // harness plumbing
     const key = groupOf(f.path);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(f);
@@ -315,7 +319,7 @@ function showOverview() {
         <span><i class="dia"></i>permission</span>
         <span><i class="area"></i>tokens used</span><span><i class="dash"></i>budget</span>
         <span><svg width="22" height="10"><rect x="0" y="6" width="6" height="4" rx="1" fill="var(--paper)"/><path d="M3 8 C 9 8, 13 2, 19 2" class="lg-msg"/><circle cx="19" cy="2" r="1.8" fill="var(--ink)" stroke="var(--paper)"/></svg>message (sent → woke them)</span>
-        <span><i class="zz"></i>asleep</span>
+        <span><i class="zz"></i>asleep</span><span><b class="rj">✕</b>send refused</span><span><i class="cutk"></i>out of budget</span>
         <span><svg width="22" height="10"><path d="M1 9 C 9 9, 13 1, 21 1" class="lg-arc"/></svg>read another agent's work</span>
         <span><svg width="22" height="10"><path d="M1 9 C 9 9, 13 1, 21 1" class="lg-arc miss"/></svg>looked, nothing there yet</span>
       </div>
@@ -340,7 +344,7 @@ function drawOverview() {
       <div class="ptitle right"><span class="state ${a.state}">${a.state}</span></div>
       <div class="role">${esc(a.role || "")}</div>
       <div>${meter(a, 26)}</div>
-      <div class="stats"><span><b>${a.tools}</b> tool calls</span>${a.failed ? `<span><b>${a.failed}</b> failed</span>` : ""}<span><b>${files}</b> files</span>${a.turns > 1 ? `<span><b>${a.turns}</b> turns</span>` : ""}
+      <div class="stats"><span><b>${a.tools}</b> tool calls</span>${a.failed ? `<span><b>${a.failed}</b> failed</span>` : ""}<span><b>${files}</b> files</span>${a.turns > 1 ? `<span><b>${a.turns}</b> turns</span>` : ""}${a.cost ? `<span><b>${"$" + a.cost.toFixed(3)}</b></span>` : ""}
         ${a.start ? `<span><b>${clock((a.end || Date.now() / 1000) - a.start)}</b></span>` : ""}</div>
       ${a.lastText.length ? `<div class="latest">${esc(plain(a.lastText.join(" ")))}</div>` : ""}
     </div>`;
@@ -457,6 +461,14 @@ function drawTimeline() {
   // with messages in the run, they are the story; file reads step back
   if (mail) arcs = `<g class="faded">${arcs}</g>`;
   arcs += mail;
+  names.forEach((n, i) => {  // a send the policies refused: it woke nobody
+    for (const r of S.agents[n].rejects) {
+      const px = x(r.ts), py = mid(i);
+      arcs += `<path class="reject" d="M${px - 4} ${py - 4} l8 8 m0 -8 l-8 8"><title>${esc(r.why)}</title></path>`;
+    }
+    const cut = S.agents[n].cut;  // out of budget: stopped here
+    if (cut) arcs += `<line class="cut" x1="${x(cut)}" x2="${x(cut)}" y1="${top(i) + 4}" y2="${floor(i)}"><title>out of budget</title></line>`;
+  });
   const live = !S.final ? `<line class="tl-now" x1="${x(now)}" x2="${x(now)}" y1="0" y2="${H - 26}"/>` : "";
   const cut = S.replay ? x(S.replay.t) : W;
   box.innerHTML = `<svg class="tl-svg" width="${W}" height="${H}"><defs>${defs}<clipPath id="tl-cut"><rect id="tl-cut-r" x="0" y="0" width="${cut}" height="${H}"/></clipPath></defs>
@@ -619,6 +631,8 @@ function appendEvent(ctx, e, replay = false) {
     }
     case "completion": if (e.how !== "reply") note("permission", `· your [${e.request}] to ${esc(e.by)}: <b>${esc(e.how)}</b> - ${esc(e.why)}`); break;
     case "message_rejected": note("error", `✉ rejected (to ${esc(e.to ?? "?")}): ${esc(e.reason)}`); break;
+    case "budget_warning": note("permission", `⚠ used 80% of its budget (${k(e.tokens)} of ${k(e.budget)} tokens)`); break;
+    case "budget_exhausted": note("error", `■ out of budget: ${k(e.tokens)} of ${k(e.budget)} tokens - stopped`); break;
     case "turn_end": note("sleep", `… ended turn ${e.turn} · asleep until a message arrives`); break;
     case "agent_done": note("done", `✓ finished (${esc(e.stop)}) · ${e.turns || 1} turns · ${k(e.tokens || 0)} tokens`); break;
     case "agent_error": note("error", `✗ error: ${esc(e.error)}`); break;
