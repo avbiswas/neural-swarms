@@ -40,4 +40,29 @@ neural-swarm stop <id>
 
 The first launch starts a supervisor and the web view at http://localhost:8642 in the background (`neural-swarm down` stops it): every run, `#/run/<id>` goes straight to one (keys `1`–`9` jump to an agent, `Esc` back to the overview). Everything lives in `~/.neural-swarms`; nothing is written into your project.
 
-Agents may only run programs you allow: `neuralcode` by default (set `NEURAL_SWARMS_COMMANDS` to widen it).
+Agents may only run programs you allow: `neuralcode`, `claude-agent-acp` and `codex-acp` by default (set `NEURAL_SWARMS_COMMANDS` to change it).
+
+## Claude Code and Codex agents (macOS)
+
+Claude Code and Codex can join a swarm through their ACP adapters. They have no sandbox of their own, so the harness runs each one under `sandbox-exec` and answers their "may I?" questions from the agent's policies. macOS only.
+
+```bash
+npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp
+export ANTHROPIC_API_KEY=...   # for claude-agent-acp
+export OPENAI_API_KEY=...      # for codex-acp
+```
+
+```yaml
+agents:
+  - {id: builder, command: [claude-agent-acp], model: sonnet, effort: low, budget_tokens: 300000, prompt: ...}
+  - {id: checker, command: [codex-acp], model: <a Codex model>, budget_tokens: 300000, prompt: ...}
+```
+
+- `neuralcode`, `claude-agent-acp` and `codex-acp` are allowed by default; `NEURAL_SWARMS_COMMANDS` (comma-separated) replaces that list.
+- `model:` is one of the adapter's own models (Claude: `sonnet`, `opus`, `haiku`, ...), not an OpenRouter id, and `effort:` (`low` ... `max`) how hard it thinks. It is not checked at validate time: at startup the harness asks the adapter to use it, and the agent fails if the adapter has no such model.
+- Keys come from the environment of the supervisor, which keeps the environment it started with: after changing a key, `neural-swarm down` and launch again. Your own `~/.claude` and `~/.codex` logins are deliberately not used, and keys are never written into a run.
+- Budgets hold for them too: neither adapter reports tokens over ACP, so the harness reads them from the logs each one keeps in its home, every few seconds while it works. No $ estimate for them (their prices aren't OpenRouter's).
+- Each agent gets its own home in `runs/<id>/homes/<agent>/` (config, caches, temp): nothing of yours leaks in, and nothing lands in your real home.
+- The sandbox lets them read everything but write only their own folder and home, the shared folders their policy grants, and your project only with `write: [project]` (never `.git`).
+- Edits, commands and fetches are approved by the harness from the policies: a write outside those folders is refused, and so is anything it doesn't recognise. "Always allow" is never chosen.
+- **`network` is a tool policy here, not a kernel one.** The adapters must reach their model's API, so the sandbox leaves the network open whatever the policy says. Without `network: true`, the harness refuses fetches and shell commands that look like network use (curl, git clone, pip install, URLs, ...). That is best-effort text matching: code an agent writes and runs can still open a connection. File writes are fenced by the kernel either way. (neural-code's `network: false` is kernel-enforced.)

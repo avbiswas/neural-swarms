@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from .config import PROJECT, Caps, SwarmConfig, grants, load, rights, starters, total_budget
 from .home import COMMANDS
+from .sandbox import SANDBOXED, adapter, check_platform
 
 
 def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> list[str]:
@@ -48,6 +49,10 @@ def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> 
             problems.append(f"{agent.id}: command '{agent.command[0]}' isn't allowed (allowed: {', '.join(COMMANDS)})")
         elif not shutil.which(agent.command[0]):
             problems.append(f"{agent.id}: command '{agent.command[0]}' is not installed")
+        elif adapter(agent.command) in SANDBOXED and check_platform():
+            problems.append(f"{agent.id}: {check_platform()}")
+        if agent.effort and adapter(agent.command) not in SANDBOXED:
+            problems.append(f"{agent.id}: effort is only for Claude Code and Codex agents")
         if agent.prompt_file and base is None:
             problems.append(f"{agent.id}: prompt_file needs a swarm file on disk; put the prompt inline")
         elif agent.prompt_file and not (base / agent.prompt_file).is_file():
@@ -61,10 +66,13 @@ def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> 
 def check_models(config: SwarmConfig) -> list[str]:
     """Every neural-code agent's model exists on OpenRouter. A short name that matches exactly one
     id ("deepseek-v4.1-flash") becomes that id ("deepseek/deepseek-v4.1-flash") - in config, so
-    launch uses it. Skipped when the list can't be had (no network)."""
+    launch uses it. Skipped when the list can't be had (no network). Claude Code and Codex use
+    their own model ids: not looked up here, the adapter says at startup if it has no such model."""
     import json
     import urllib.request
 
+    if not any(adapter(a.command) == "neuralcode" for a in [*config.agents, *config.templates]):
+        return []
     try:
         with urllib.request.urlopen("https://openrouter.ai/api/v1/models", timeout=5) as answer:
             known = {m["id"] for m in json.load(answer)["data"]}
@@ -72,7 +80,7 @@ def check_models(config: SwarmConfig) -> list[str]:
         return []
     problems = []
     for agent in [*config.agents, *config.templates]:
-        if Path(agent.command[0]).name != "neuralcode" or agent.model in known:  # neural-code uses OpenRouter ids
+        if adapter(agent.command) != "neuralcode" or agent.model in known:  # neural-code uses OpenRouter ids
             continue
         same = sorted(k for k in known if k.split("/", 1)[-1] == agent.model)
         if len(same) == 1:

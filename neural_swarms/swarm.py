@@ -47,6 +47,11 @@ from pydantic import ValidationError
 
 from .config import PROJECT, Caps, grants, load, starters, total_budget
 from .home import HEARTBEAT, HOME, LOCK, LOG, REQUESTS, RUNS
+from .permissions import respond
+from .sandbox import SANDBOXED, adapter_env, auth_method, home as adapter_home, session_settings, write_roots
+from .sandbox import usage as adapter_usage
+from .sandbox import adapter as adapter_of
+from .sandbox import wrap as sandbox_wrap
 from .validate import validate
 
 HERE = Path(__file__).resolve().parent  # where this package is installed
@@ -130,7 +135,9 @@ def launch(path, caps=None, text=None, project=None):
             run, agent.id, ids, config.swarm.shared, can[agent.id], frozen["start"], menu, project=project)
         spec["cwd"] = str(project) if PROJECT in can[agent.id]["write"] else None
         (run / "agents" / agent.id).mkdir(parents=True)
-        spec["command"] = setup(run, agent.id, agent.command, can[agent.id]["write"], can[agent.id]["network"])
+        spec["adapter"] = adapter_of(agent.command)  # what it is, before setup wraps the command
+        spec["command"] = setup(run, agent.id, agent.command, can[agent.id]["write"], can[agent.id]["network"],
+                                project=spec["cwd"])
     (run / "swarm.json").write_text(json.dumps(frozen, indent=2))
     (run / "swarm.yaml").write_text(text)  # exactly what was launched
 
@@ -142,15 +149,20 @@ def launch(path, caps=None, text=None, project=None):
     return run_id
 
 
-def setup(run, me, command, write, network=False):
+def setup(run, me, command, write, network=False, project=None):
     """The command that starts an agent, after giving neural-code its settings and home.
 
     neural-code may write only inside its own folder; the settings let it write the
     shared folders its policies allow (its permission check and its OS sandbox both
     read them). They live outside the agent's folder, so it can't edit them. Its home
     is inside the run too: no skills, settings or sessions of yours leak in. (Keys come
-    in through the environment - see agent_env - and are never written here.)"""
+    in through the environment - see agent_env - and are never written here.)
+
+    Claude Code and Codex have no sandbox of their own: they run under sandbox-exec, with a home
+    inside the run (see sandbox.py). Their `network` grant is a tool policy, not a kernel one."""
     command = [shutil.which(command[0]) or command[0], *command[1:]]  # the installed program, found now
+    if adapter_of(command) in SANDBOXED:
+        return sandbox_wrap(command, adapter_of(command), run, me, write, project)
     if Path(command[0]).name != "neuralcode":
         return command
     # Its own folder in the run (its outbox is there, even when it works in the project), and the
@@ -359,6 +371,8 @@ def prices(models):
     Only an estimate: real bills can differ (caching, provider routing)."""
     import urllib.request
 
+    if not models:
+        return {}
     try:
         with urllib.request.urlopen("https://openrouter.ai/api/v1/models", timeout=5) as answer:
             listing = json.load(answer)["data"]
@@ -410,6 +424,8 @@ class Agent:
     def __init__(self, spec, run, db, team):
         self.spec, self.id, self.db, self.team = spec, spec["id"], db, team
         self.status = run / "status.json"  # who is busy: the PostOffice writes it, mailbox.py reads it
+        self.run = run
+        self.grants = {}  # what it may do, expanded: the post office sets it (enrol); permissions are answered from it
         self.folder = run / "agents" / self.id  # its own, in the run
         self.folder.mkdir(parents=True, exist_ok=True)
         self.cwd = Path(spec["cwd"]) if spec.get("cwd") else self.folder  # the user's project, if it edits it
@@ -444,25 +460,55 @@ class Agent:
 
     async def open(self):
         command = [arg.replace("{model}", self.spec["model"]) for arg in self.spec["command"]]
+        kind = self.spec.get("adapter") or adapter_of(self.spec["command"])  # recorded at setup (command[0] may be
+        # sandbox-exec by now); a run frozen before that was recorded has only neural-code's plain command
+        self.kind, self.counted = kind, 0.0
+        if kind in SANDBOXED:  # its own home in the run; the model is chosen after session/new
+            env = adapter_env(agent_env(), adapter_home(self.run, self.id), kind)
+        else:
+            env = {**agent_env(keys=kind == "neuralcode"), "MODEL": self.spec["model"]}
         self.proc = await asyncio.create_subprocess_exec(
-            *command, cwd=self.cwd,
-            env={**agent_env(keys=Path(command[0]).name == "neuralcode"), "MODEL": self.spec["model"]},
+            *command, cwd=self.cwd, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
             limit=16 * 1024 * 1024,  # one JSON message per line, and tool output can be big
         )
         self.reader = asyncio.create_task(self.read())
-        await self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        started = await self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        if kind == "codex-acp":  # it must be told which login to use; ours is the key in the environment
+            login = auth_method(started.get("authMethods"), env)
+            if not login:
+                raise RuntimeError("codex-acp needs OPENAI_API_KEY or CODEX_API_KEY in the environment")
+            await self.request("authenticate", {"methodId": login})
         mailbox = {"name": "swarm", "command": sys.executable, "env": [], "args": [
             str(HERE / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
             "--status", str(self.status)] + (["--templates", ",".join(self.templates)] if self.templates else [])}
         session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": [mailbox]})
         self.session = session["sessionId"]
+        if kind in SANDBOXED:  # never run some other model than the one asked for
+            for method, params in session_settings(kind, session, self.spec["model"], self.spec.get("effort")):
+                await self.request(method, params)
 
     async def prompt(self, text):
         result = await self.request("session/prompt", {
             "sessionId": self.session, "prompt": [{"type": "text", "text": text}]})
         self.flush()
+        self.count_tokens(every=0)  # the turn's last call is in the logs now
         return result
+
+    def count_tokens(self, every=2.0):
+        """Claude Code and Codex don't report usage over ACP: read it from the logs in their home,
+        at most every few seconds while they work, so the budget still holds mid-turn."""
+        if getattr(self, "kind", None) not in SANDBOXED or time.monotonic() - self.counted < every:
+            return
+        self.counted = time.monotonic()
+        session = adapter_usage(self.kind, adapter_home(self.run, self.id))
+        tokens = session["prompt_tokens"] + session["completion_tokens"]
+        if tokens == self.tokens:
+            return
+        self.tokens, self.usage = tokens, session
+        self.cost = cost(session, self.price) if self.price else self.cost
+        log(self.db, self.id, "usage", used=None, session=session, cost=round(self.cost, 6))
+        self.on_tokens()
 
     async def close(self):
         if getattr(self, "proc", None) and self.proc.returncode is None:
@@ -505,12 +551,13 @@ class Agent:
             elif message["method"] == "session/update":
                 self.on_update(message["params"]["update"])
             elif message["method"] == "session/request_permission":
-                # Permissions get their own stage. Until then: no, and write it down.
+                # Answered from its grants: see permissions.py. Anything unclear is a no.
                 self.flush()
-                log(self.db, self.id, "permission", title=message["params"]["toolCall"].get("title"),
-                    decision="deny")
-                self.send({"id": message["id"], "result": {
-                    "outcome": {"outcome": "selected", "optionId": "reject_once"}}})
+                # roots: the same folders its OS sandbox lets it write
+                roots = write_roots(self.run, self.id, self.grants.get("write", []), self.spec.get("cwd"))
+                result, what = respond(message["params"], self.cwd, roots, self.grants.get("network", False))
+                log(self.db, self.id, "permission", **what)
+                self.send({"id": message["id"], "result": result})
 
     def on_update(self, update):
         kind = update["sessionUpdate"]
@@ -529,7 +576,9 @@ class Agent:
         elif kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
             log(self.db, self.id, "tool_result", call=update.get("toolCallId"), status=update["status"],
                 output=str(update.get("rawOutput") or "")[:2000])
-        elif kind == "usage_update":
+        if kind in ("tool_call", "tool_call_update"):
+            self.count_tokens()
+        if kind == "usage_update":
             meta = update.get("_meta", {}).get("neuralcode", {})
             session = meta.get("session_usage") or {}
             self.tokens = (session.get("prompt_tokens") or 0) + (session.get("completion_tokens") or 0) or self.tokens
@@ -589,6 +638,7 @@ class PostOffice:
 
     def enrol(self, agent):
         agent.price = self.price_list.get(agent.spec["model"])
+        agent.grants = self.grants[agent.id]
         agent.on_tokens = lambda: self.check_budget(agent)
         spawn = self.grants[agent.id].get("spawn")
         agent.templates = spawn["templates"] if spawn else []
@@ -651,7 +701,9 @@ class PostOffice:
                             "max": min(sub["max"], grant["max"]), "depth": depth}
         team = [*self.agents, name]
         spec = {**template, "id": name, "parent": parent.id, "template": template["id"],
-                "command": setup(self.folder, name, template["command"], can["write"], can["network"]),
+                "adapter": adapter_of(template["command"]),
+                "command": setup(self.folder, name, template["command"], can["write"], can["network"],
+                                 project=self.project),
                 "prompt": template["prompt"].rstrip() + "\n\n" + where_things_are(
                     self.folder, name, team, self.shared, can, self.start, self.templates, parent=parent.id,
                     project=self.project),
@@ -1027,7 +1079,7 @@ async def run_swarm(run_id):
     log(db, None, "run_start", name=swarm["name"], goal=swarm["goal"],
         agents=[a["id"] for a in swarm["agents"]])
 
-    price_list = prices({a["model"] for a in swarm["agents"]})
+    price_list = prices({a["model"] for a in swarm["agents"] if a.get("adapter") not in SANDBOXED})
     log(db, None, "prices", models=price_list)
     office = PostOffice(run, swarm, db, price_list)
     main = asyncio.create_task(office.run())
