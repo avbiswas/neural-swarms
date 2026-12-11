@@ -5,3 +5,6 @@ __pycache__/
 # written while swarms run
 control/
 runs/
+
+.env
+.envrc
