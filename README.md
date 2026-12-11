@@ -42,7 +42,7 @@ neural-swarm stop <id>
 
 The first launch starts a supervisor and the web view at http://localhost:8642 in the background (`neural-swarm down` stops it): every run, `#/run/<id>` goes straight to one (keys `1`–`9` jump to an agent, `Esc` back to the overview). Everything lives in `~/.neural-swarms`; nothing is written into your project.
 
-Agents may only run programs you allow: `neuralcode`, `claude-agent-acp`, `codex-acp` and `claude` by default (set `NEURAL_SWARMS_COMMANDS` to change it).
+Agents may only run programs you allow: `neuralcode`, `claude-agent-acp`, `codex-acp`, `claude` and `codex` by default (set `NEURAL_SWARMS_COMMANDS` to change it).
 
 ## Claude Code and Codex agents (macOS)
 
@@ -60,7 +60,7 @@ agents:
   - {id: checker, command: [codex-acp], model: <a Codex model>, budget_tokens: 300000, prompt: ...}
 ```
 
-- `neuralcode`, `claude-agent-acp`, `codex-acp` and `claude` are allowed by default; `NEURAL_SWARMS_COMMANDS` (comma-separated) replaces that list.
+- `neuralcode`, `claude-agent-acp`, `codex-acp`, `claude` and `codex` are allowed by default; `NEURAL_SWARMS_COMMANDS` (comma-separated) replaces that list.
 - `model:` is one of the adapter's own models (Claude: `sonnet`, `opus`, `haiku`, ...), not an OpenRouter id, and `effort:` (`low` ... `max`) how hard it thinks. It is not checked at validate time: at startup the harness asks the adapter to use it, and the agent fails if the adapter has no such model.
 - Keys come from the environment of the supervisor, which keeps the environment it started with: after changing a key, `neural-swarm down` and launch again. Your own `~/.claude` and `~/.codex` logins are deliberately not used, and keys are never written into a run.
 - Budgets hold for them too: neither adapter reports tokens over ACP, so the harness reads them from the logs each one keeps in its home, every few seconds while it works. No $ estimate for them (their prices aren't OpenRouter's).
@@ -84,3 +84,18 @@ agents:
 - `ANTHROPIC_API_KEY` is removed from its environment: `claude -p` would otherwise bill the key instead of your plan.
 - Budgets count every model call as it happens; the $ shown is what the API would have charged, not what your plan costs.
 
+## Codex on your subscription (macOS)
+
+`command: [codex]` runs the `codex` CLI on your ChatGPT login, the same way: each turn is one `codex exec --json`, later turns `exec resume` the thread. Its own sandbox can't nest inside ours, so it runs with none and the harness's `sandbox-exec` fence is the only one (writes: its grants and `~/.codex`). Your Codex config is ignored, and usage counts against your plan. Plans have usage limits, and a long competition can hit them: an agent that hits one stops.
+
+## Environments
+
+A swarm can act in a world: a market, a game, a competition. The world is an MCP server named in the swarm file, and the harness runs one copy for the whole run, outside every sandbox. Every agent gets its tools next to `send_message`. So the rules live in code instead of a referee agent's prompt: each call says which agent made it, the hidden state stays hidden, and the world can message agents when something happens (a round opens, time is up).
+
+```yaml
+environment:
+  name: market
+  command: [python3, server.py, --game, bloodbath]
+```
+
+[`environments/`](environments/) has the plumbing (`mcp.py`) and three to try: a calm stock market experiment, BLOODBATH (the same market with inside tips, short selling, private deals and an elimination every round), and a GPT-2 training contest between Team Claude and Team Codex.
