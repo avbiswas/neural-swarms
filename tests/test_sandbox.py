@@ -218,7 +218,7 @@ def test_setup_neuralcode_as_before(run, tmp_path):
         "permissions": {"write_paths": folders, "bash": {"*": "allow"}},
         "sandbox": {"write_paths": folders, "network": False,
                     # the whole run is hidden (all of ~/.neural-swarms, when the run is in there) but the agents' folders (not private) and readable shared ones
-                    "deny_read": [str(run.resolve())], "allow_read": [str(run.resolve() / "agents")]}}
+                    "deny_read": [str(run.resolve())], "allow_read": [str(run.resolve() / "agents"), str(run.resolve() / "logs" / "me.stderr")]}}
     assert (run / "homes" / "me").is_dir() and not (run / "homes" / "me" / "tmp").exists()
 
 

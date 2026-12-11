@@ -42,6 +42,8 @@ class AgentConfig(Strict):
     prompt_file: str | None = None  # ...or a file holding it (relative to the yaml)
     policies: list[Name] | None = None  # names from the top-level policies
     effort: str | None = None  # Claude Code / Codex only: how hard it thinks (low, medium, high, ...)
+    temperature: float | None = Field(None, ge=0, le=2)  # neural-code only: sampling temperature
+    max_turns: int = Field(20, gt=0, le=200)  # its first turn plus every wake-up; a coordinator may need more
 
     @model_validator(mode="after")
     def one_prompt(self):

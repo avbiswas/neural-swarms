@@ -83,6 +83,8 @@ agents:
     command: [neuralcode, --acp]   # how to start the agent (an ACP agent over stdio)
     model: <exact id from the user>
     budget_tokens: 200000          # this agent's own limit, across all its turns
+    temperature: 0.8               # optional, neural-code only: more varied answers (default: the model's)
+    max_turns: 20                  # optional: turns it may take (first + each wake-up); raise for a busy coordinator
     policies: [lead]               # only if the file has policies; then every agent lists its own ([] is fine)
     prompt: |                      # OR prompt_file: prompts/editor.md (relative to the yaml)
       You are the editor on a team of agents working on ...

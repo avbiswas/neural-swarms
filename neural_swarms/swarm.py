@@ -159,6 +159,9 @@ def hiding(run, me, can, private):
     run = Path(run).resolve()
     readable = [] if private else [run / "agents"]
     readable += [run / "shared" / name for name in can.get("read", [])]
+    # Its own error log: the harness hands it over as stderr, and Node won't even start if it
+    # can't look at the file its stderr goes to.
+    readable.append(run / "logs" / f"{me}.stderr")
     return [HOME.resolve() if HOME.resolve() in run.parents else run], readable
 
 
@@ -490,6 +493,8 @@ class Agent:
             env = adapter_env(agent_env(), adapter_home(self.run, self.id), kind)
         else:
             env = {**agent_env(keys=kind == "neuralcode"), "MODEL": self.spec["model"]}
+            if self.spec.get("temperature") is not None:
+                env["TEMPERATURE"] = str(self.spec["temperature"])
         self.proc = await asyncio.create_subprocess_exec(
             *command, cwd=self.cwd, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
@@ -1050,8 +1055,9 @@ class PostOffice:
                     self.turns.add(task)
                     task.add_done_callback(self.turns.discard)
                 if agent.state == "idle" and any(m["wake"] for m in agent.inbox):
-                    if agent.turns >= MAX_TURNS:
-                        self.fail(agent, f"reached {MAX_TURNS} turns")
+                    limit = agent.spec.get("max_turns") or MAX_TURNS
+                    if agent.turns >= limit:
+                        self.fail(agent, f"reached {limit} turns")
                         continue
                     batch, agent.inbox = agent.inbox, []
                     self.start_turn(agent, self.wake_text(agent, batch), batch)

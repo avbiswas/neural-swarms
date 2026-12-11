@@ -53,6 +53,8 @@ def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> 
             problems.append(f"{agent.id}: {check_platform()}")
         if agent.effort and adapter(agent.command) not in SANDBOXED:
             problems.append(f"{agent.id}: effort is only for Claude Code and Codex agents")
+        if agent.temperature is not None and adapter(agent.command) != "neuralcode":
+            problems.append(f"{agent.id}: temperature is only for neural-code agents (Claude Code and Codex don't let you set it)")
         if agent.prompt_file and base is None:
             problems.append(f"{agent.id}: prompt_file needs a swarm file on disk; put the prompt inline")
         elif agent.prompt_file and not (base / agent.prompt_file).is_file():

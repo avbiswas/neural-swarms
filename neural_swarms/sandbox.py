@@ -58,7 +58,17 @@ def layers(roots, home_dir, hide=(), readable=()):
     rules = {"hide": "(deny file-read* file-write* file-link (subpath {0}))",
              "read": "(allow file-read* (subpath {0}))\n(deny file-write* file-link (subpath {0}))",
              "write": "(allow file-read* file-write* file-link (subpath {0}))"}
-    return "\n".join(rules[kind].format(quote(p)) for p, kind in sorted(marked, key=lambda m: len(m[0].parts)))
+    lines = [rules[kind].format(quote(p)) for p, kind in sorted(marked, key=lambda m: len(m[0].parts))]
+    # The folders between a hidden one and what it may see inside it: each one itself (its
+    # name list), not what's in it. Node needs them to know its working directory, and Claude
+    # Code checks every folder above its settings before it will start.
+    steps = set()
+    for hidden in [Path(p) for p in hide]:
+        for path, kind in marked:
+            if kind != "hide" and hidden in path.parents:
+                steps |= {a for a in path.parents if a == hidden or hidden in a.parents}
+    lines += [f"(allow file-read* (literal {quote(a)}))" for a in sorted(steps)]
+    return "\n".join(lines)
 
 
 def profile(roots, home_dir, hide=(), readable=()):
