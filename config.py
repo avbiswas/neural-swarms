@@ -8,7 +8,10 @@ it. Three parts:
   swarm     how they connect: folders they share, who starts at t=0, and the
             whole swarm's token budget
   policies  named permissions, attached to agents: who an agent may start a
-            conversation with (send) and which shared folders it may write
+            conversation with (send), which shared folders it may write, and
+            which templates it may create new agents from (spawn)
+  templates agents that don't exist at launch: an agent with a spawn grant
+            creates them while the swarm runs (spawn_agent)
 
 With no policies anywhere, every agent may message every other one and write
 every shared folder. Once there are policies, every agent lists its own, and
@@ -53,46 +56,76 @@ class SwarmSettings(Strict):
     budget_tokens: int | None = Field(None, gt=0)
 
 
+class Spawn(Strict):
+    templates: list[Name] = Field(min_length=1)  # which templates it may create agents from
+    max: int = Field(4, gt=0)  # how many agents it may create, in the whole run
+    depth: int = Field(1, gt=0)  # 1: its children can't spawn; 2: they can, but their children can't; ...
+
+
 class Policy(Strict):
     send: list[str] = []  # agent ids it may start a conversation with, or "*" for everyone
     write: list[Name] = []  # shared folders it may write
+    spawn: Spawn | None = None  # may create agents from templates (spawn_agent)
 
 
 class SwarmConfig(Strict):
     name: str
     goal: str  # the problem, in the user's words
-    agents: list[AgentConfig] = Field(min_length=2)  # a swarm is more than one agent
+    agents: list[AgentConfig] = Field(min_length=1)
     swarm: SwarmSettings = SwarmSettings()
     policies: dict[Name, Policy] | None = None
+    templates: list[AgentConfig] = []  # created while the swarm runs, by agents with a spawn grant
+
+    @model_validator(mode="after")
+    def a_team(self):
+        if len(self.agents) < 2 and not self.templates:  # a swarm is more than one agent
+            raise ValueError("a swarm needs at least 2 agents, or 1 that creates others from templates")
+        return self
 
 
 class Caps(BaseModel):
     """Set by you when the harness starts. The neural-swarm-god agent can't raise them."""
 
-    max_agents: int = 8
+    max_agents: int = 8  # in the whole run, spawned agents included
     max_total_tokens: int = 2_000_000
 
 
+def rights(config, policy_names):
+    """What a list of policies grants, before expanding names:
+    {"send": set of ids or "*", "write": set of folders, "spawn": {"templates", "max", "depth"} or None}."""
+    send, write, spawn = set(), set(), None
+    for name in policy_names or []:
+        policy = (config.policies or {}).get(name)
+        if not policy:
+            continue  # validate() reports it
+        send |= set(policy.send)
+        write |= set(policy.write)
+        if policy.spawn:
+            spawn = spawn or {"templates": set(), "max": 0, "depth": 0}
+            spawn["templates"] |= set(policy.spawn.templates)
+            spawn["max"] = max(spawn["max"], policy.spawn.max)
+            spawn["depth"] = max(spawn["depth"], policy.spawn.depth)
+    return {"send": send, "write": write, "spawn": spawn}
+
+
+def expand(config, policy_names, me, ids):
+    """rights() with names resolved against the agents that exist now (`*` = all of them)."""
+    r = rights(config, policy_names)
+    spawn = r["spawn"] and {**r["spawn"], "templates": sorted(r["spawn"]["templates"])}
+    return {"send": [i for i in ids if i != me and ("*" in r["send"] or i in r["send"])],
+            "write": [f for f in config.swarm.shared if f in r["write"]], "spawn": spawn}
+
+
 def grants(config):
-    """What each agent may actually do: {id: {"send": [ids], "write": [folders]}}.
+    """What each agent may actually do: {id: {"send": [ids], "write": [folders], "spawn": ...}}.
 
     The one place policies are expanded - the validator, the prompts, the
     sandbox settings and the post office all use this. Unknown names are
     skipped here; validate() reports them."""
     ids = [a.id for a in config.agents]
-    out = {}
-    for agent in config.agents:
-        if config.policies is None:  # no policies: everyone, everywhere
-            out[agent.id] = {"send": [i for i in ids if i != agent.id], "write": list(config.swarm.shared)}
-            continue
-        send, write = set(), set()
-        for name in agent.policies or []:
-            policy = config.policies.get(name)
-            if policy:
-                send |= {i for i in ids if i != agent.id and ("*" in policy.send or i in policy.send)}
-                write |= set(policy.write)
-        out[agent.id] = {"send": [i for i in ids if i in send], "write": [f for f in config.swarm.shared if f in write]}
-    return out
+    if config.policies is None:  # no policies: everyone, everywhere, and nobody spawns
+        return {i: {"send": [o for o in ids if o != i], "write": list(config.swarm.shared), "spawn": None} for i in ids}
+    return {a.id: expand(config, a.policies, a.id, ids) for a in config.agents}
 
 
 def total_budget(config):

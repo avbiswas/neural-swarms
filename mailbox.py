@@ -18,6 +18,7 @@ Standard library only: MCP over stdio is JSON-RPC, one message per line.
 
 import argparse
 import json
+import re
 import sys
 import time
 import uuid
@@ -44,7 +45,8 @@ def tool(team, me):
         "inputSchema": {
             "type": "object",
             "properties": {
-                "to": {"type": "string", "enum": [t for t in team if t != me], "description": "teammate id"},
+                "to": {"type": "string", "description": "teammate id: " + ", ".join(t for t in team if t != me)
+                       + " (and any agent created later)"},
                 "text": {"type": "string", "description": f"the message, at most {MAX_BYTES} bytes"},
                 "expect_reply": {"type": "boolean", "default": False},
                 "in_reply_to": {"type": "integer", "description": "the number of the message you are answering"},
@@ -55,19 +57,81 @@ def tool(team, me):
     }
 
 
+SPAWN_DESCRIPTION = """Create a new teammate from a template, and give it a task.
+
+- It starts right away with its template's role, and your task arrives as a request from you:
+  you'll hear back (its reply, or a note that it stopped). To wait, END YOUR TURN.
+- Its budget comes out of yours. Create one only when the work really splits.
+- You and the agents you create can always message each other, by the name you gave."""
+
+
+def spawn_tool(templates):
+    return {
+        "name": "spawn_agent",
+        "description": SPAWN_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "template": {"type": "string", "enum": templates},
+                "name": {"type": "string", "description": "a new, short name: lowercase letters, digits, dashes"},
+                "task": {"type": "string", "description": "what you need from it, and what to send back"},
+            },
+            "required": ["template", "name", "task"],
+        },
+    }
+
+
+SPAWNED = set()  # names we asked for that status.json may not show yet
+
+
+def read_status(args):
+    try:  # the harness keeps this up to date: who exists, who is busy, who may message whom
+        return json.loads(args.status.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def spawn(args, call):
+    """One spawn_agent call -> one file in the outbox. Returns (text, is_error)."""
+    template, name, task = call.get("template"), str(call.get("name") or ""), str(call.get("task") or "")
+    status = read_status(args)
+    grant = (status.get(args.me) or {}).get("spawn") or {}
+    pending = len(SPAWNED - set(status))
+    if template not in (grant.get("templates") or args.templates):
+        return f"No template called {template!r} you may use. Yours: {', '.join(args.templates)}.", True
+    if grant and grant.get("depth", 1) < 1:
+        return "You can't create agents: you were created by one, and the depth limit stops here.", True
+    if grant and grant.get("left", 1) - pending < 1:
+        return "You've created as many agents as you're allowed to.", True
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+        return "A name is lowercase letters, digits and dashes, e.g. writer-noir.", True
+    if name in status or name in SPAWNED or name in args.team:
+        return f"There is already an agent called {name}. Pick another name.", True
+    if not task.strip():
+        return "Give it a task.", True
+    if len(task.encode()) > MAX_BYTES:
+        return f"Task too long ({len(task.encode())} bytes, limit {MAX_BYTES}). Write it to a file and send the path.", True
+    envelope = {"id": uuid.uuid4().hex, "spawn": template, "name": name, "task": task}
+    args.outbox.mkdir(parents=True, exist_ok=True)
+    temp = args.outbox / f".{envelope['id']}.tmp"
+    temp.write_text(json.dumps(envelope))
+    temp.rename(args.outbox / f"{envelope['id']}.json")
+    SPAWNED.add(name)
+    return (f"Creating `{name}` from template {template}. It starts on your task now and will answer you: "
+            "end your turn to wait. (If the harness refuses - e.g. not enough budget left - you'll be told.)"), False
+
+
 def send(args, call):
     """One send_message call -> one file in the outbox. Returns (text, is_error)."""
     to, text = call.get("to"), call.get("text") or ""
+    status = read_status(args)
+    team = set(status) | set(args.team) | SPAWNED
     if to == args.me:
         return "You can't message yourself.", True
-    if to not in args.team:
-        return f"No teammate called {to!r}. Your teammates: {', '.join(t for t in args.team if t != args.me)}.", True
+    if to not in team:
+        return f"No teammate called {to!r}. Your teammates: {', '.join(sorted(t for t in team if t != args.me))}.", True
     if not text.strip():
         return "The message is empty.", True
-    try:  # the harness keeps this up to date: who is busy, who may message whom
-        status = json.loads(args.status.read_text())
-    except (OSError, ValueError):
-        status = {}
     mine = status.get(args.me)
     if mine and to not in mine.get("may_send", [to]) and to not in mine.get("may_reply", []):
         allowed = ", ".join(mine.get("may_send", [])) or "nobody"
@@ -115,6 +179,7 @@ def main():
     parser.add_argument("--outbox", required=True, type=Path)
     parser.add_argument("--team", required=True, type=lambda s: s.split(","))
     parser.add_argument("--status", required=True, type=Path)
+    parser.add_argument("--templates", default="", type=lambda s: [t for t in s.split(",") if t])  # may spawn from
     args = parser.parse_args()
 
     for line in sys.stdin:
@@ -128,9 +193,12 @@ def main():
             result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                       "capabilities": {"tools": {}}, "serverInfo": {"name": "swarm", "version": "0.1"}}
         elif method == "tools/list":
-            result = {"tools": [tool(args.team, args.me)]}
+            result = {"tools": [tool(args.team, args.me)] + ([spawn_tool(args.templates)] if args.templates else [])}
         elif method == "tools/call" and params.get("name") == "send_message":
             text, failed = send(args, params.get("arguments") or {})
+            result = {"content": [{"type": "text", "text": text}], "isError": failed}
+        elif method == "tools/call" and params.get("name") == "spawn_agent" and args.templates:
+            text, failed = spawn(args, params.get("arguments") or {})
             result = {"content": [{"type": "text", "text": text}], "isError": failed}
         elif method == "ping":
             result = {}

@@ -29,6 +29,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import secrets
 import signal
 import sqlite3
@@ -93,27 +94,20 @@ def launch(path, caps=None):
     can = frozen["grants"] = grants(config)  # what each agent may actually do, expanded once
     frozen["start"] = starters(config)
     frozen["budget_tokens"] = total_budget(config)  # the whole swarm's
+    frozen["max_agents"] = caps.max_agents  # spawned agents count too
+    for template, spec in zip(config.templates, frozen["templates"]):
+        if template.prompt_file:  # created later, from what the file said now
+            spec["prompt"], spec["prompt_file"] = (path.parent / template.prompt_file).read_text(), None
+    menu = {t["id"]: t for t in frozen["templates"]}
+    ids = [a.id for a in config.agents]
     for agent, spec in zip(config.agents, frozen["agents"]):
         if agent.prompt_file:
             spec["prompt"] = (path.parent / agent.prompt_file).read_text()
             spec["prompt_file"] = None
-        spec["prompt"] = spec["prompt"].rstrip() + "\n\n" + where_things_are(config, run, agent.id)
+        spec["prompt"] = spec["prompt"].rstrip() + "\n\n" + where_things_are(
+            run, agent.id, ids, config.swarm.shared, can[agent.id], frozen["start"], menu)
         (run / "agents" / agent.id).mkdir(parents=True)
-        if Path(agent.command[0]).name == "neuralcode":
-            # neural-code may write only inside its own folder; this lets it write the
-            # shared folders its policies allow (its permission check and its OS sandbox
-            # both read it). The file lives outside the agent's folder, so it can't edit it.
-            folders = [str(run / "shared" / name) for name in can[agent.id]["write"]]
-            settings = run / "settings" / f"{agent.id}.json"
-            settings.parent.mkdir(exist_ok=True)
-            settings.write_text(json.dumps(
-                {"permissions": {"write_paths": folders}, "sandbox": {"write_paths": folders}}, indent=2))
-            # Its own neural-code home, inside the run: no skills, settings or sessions
-            # of yours leak in, and its sessions stay with the run. (Keys come in
-            # through the environment - see agent_env - and are never written here.)
-            home = run / "homes" / agent.id
-            home.mkdir(parents=True)
-            spec["command"] = [*agent.command, "--settings", str(settings), "--home", str(home)]
+        spec["command"] = setup(run, agent.id, agent.command, can[agent.id]["write"])
     (run / "swarm.json").write_text(json.dumps(frozen, indent=2))
 
     REQUESTS.mkdir(parents=True, exist_ok=True)
@@ -121,34 +115,68 @@ def launch(path, caps=None):
     return run_id
 
 
-def where_things_are(config, run, me):
-    """The part of every prompt the harness writes: where things are, and who you may talk to."""
-    can, start = grants(config), starters(config)
-    others = [a.id for a in config.agents if a.id != me]
+def setup(run, me, command, write):
+    """The command that starts an agent, after giving neural-code its settings and home.
+
+    neural-code may write only inside its own folder; the settings let it write the
+    shared folders its policies allow (its permission check and its OS sandbox both
+    read them). They live outside the agent's folder, so it can't edit them. Its home
+    is inside the run too: no skills, settings or sessions of yours leak in. (Keys come
+    in through the environment - see agent_env - and are never written here.)"""
+    if Path(command[0]).name != "neuralcode":
+        return list(command)
+    folders = [str(run / "shared" / name) for name in write]
+    settings = run / "settings" / f"{me}.json"
+    settings.parent.mkdir(exist_ok=True)
+    settings.write_text(json.dumps(
+        {"permissions": {"write_paths": folders}, "sandbox": {"write_paths": folders}}, indent=2))
+    home = run / "homes" / me
+    home.mkdir(parents=True, exist_ok=True)
+    return [*command, "--settings", str(settings), "--home", str(home)]
+
+
+def where_things_are(run, me, team, shared, can, start, templates, parent=None):
+    """The part of every prompt the harness writes: where things are, and who you may talk to.
+
+    team: every agent that exists now. can: this agent's grants. templates: what may be
+    spawned, by id. parent: who created this agent, if it was spawned."""
+    others = [a for a in team if a != me]
     lines = ["## Where things are (added by the harness)", "",
              f"You are `{me}`. Your folder is {run / 'agents' / me}/ - your working directory. Keep your own work there.",
              "", "Your teammates. You can read their folders, not write in them:"]
     lines += [f"- `{o}`: {run / 'agents' / o}/" for o in others]
-    if config.swarm.shared:
+    if shared:
         lines += ["", "Shared folders - everyone can read them:"]
-        lines += [f"- {run / 'shared' / name}/" + (" (you can write here)" if name in can[me]["write"] else " (read only for you)")
-                  for name in config.swarm.shared]
-    if len(start) == len(config.agents):
+        lines += [f"- {run / 'shared' / name}/" + (" (you can write here)" if name in can["write"] else " (read only for you)")
+                  for name in shared]
+    if parent:
+        lines += ["", f"`{parent}` created you for a task: it's the message below. Reply to `{parent}` when you're done."]
+    elif len(start) == len(team):
         lines += ["", "Everyone started when you did, so a teammate's file may not exist yet."]
     else:
         asleep = [o for o in others if o not in start]
         lines += ["", f"At the start only {', '.join(f'`{s}`' for s in start)} began working. The others "
                   f"({', '.join(f'`{o}`' for o in asleep)}) start the first time someone messages them."]
-    may = can[me]["send"]
+    may = can["send"]
     lines += ["", "## Talking to teammates", "",
               "Use the send_message tool. To wait for a teammate, END YOUR TURN: you'll be woken when a",
               "message arrives, in this same conversation. Don't poll, sleep or keep checking folders.",
               "When you need an answer, send with expect_reply=true. When you answer a message, set",
               "in_reply_to to its number. Say what you decided, why, and which file to read."]
-    if len(may) < len(others):
+    if len(may) < len(others) or templates:
         lines += ["", ("You may start a conversation with: " + ", ".join(f"`{m}`" for m in may) + ".") if may
                   else "You don't start conversations.",
                   "You can always reply to a teammate who messages you (once per message: in the turn you read it, or later for a request you haven't answered yet)."]
+    spawn = can.get("spawn")
+    if spawn:
+        lines += ["", "## Creating teammates", "",
+                  f"You can create new agents with the spawn_agent tool, at most {spawn['max']} in this run. Templates:"]
+        for t in spawn["templates"]:
+            role = next((line.strip() for line in templates[t]["prompt"].splitlines() if line.strip()), "")
+            lines.append(f"- `{t}` ({templates[t]['budget_tokens']:,} tokens, taken from your budget): {role[:160]}")
+        lines += ["Give each a short name and a task. It starts right away, with its template's role and your",
+                  "task as a request from you; its reply wakes you. You and the agents you create can always",
+                  "message each other. Create one only when the work really splits: each costs budget."]
     return "\n".join(lines)
 
 
@@ -280,6 +308,12 @@ class Agent:
         self.cost = 0.0
         self.warned = self.exhausted = False
         self.cut = ""  # why it was stopped for budget: its own, or the swarm's
+        # spawning
+        self.parent = spec.get("parent")  # who created it, if it was spawned
+        self.children = []  # whom it created
+        self.spawned = 0
+        self.depth = 0  # how many more generations below it may exist
+        self.templates = []  # what it may create agents from (spawn_agent is offered only if any)
         self.on_tokens = lambda: None  # the post office checks the budget on every update
 
     async def open(self):
@@ -294,7 +328,7 @@ class Agent:
         await self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         mailbox = {"name": "swarm", "command": sys.executable, "env": [], "args": [
             str(ROOT / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
-            "--status", str(self.status)]}
+            "--status", str(self.status)] + (["--templates", ",".join(self.templates)] if self.templates else [])}
         session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": [mailbox]})
         self.session = session["sessionId"]
 
@@ -335,7 +369,9 @@ class Agent:
         async for raw in self.proc.stdout:
             message = json.loads(raw)
             if "method" not in message:  # an answer to one of our requests
-                future = self.pending.pop(message["id"])
+                future = self.pending.pop(message["id"], None)
+                if future is None or future.done():
+                    continue  # nobody is waiting any more (the turn was cancelled)
                 if "error" in message:
                     future.set_exception(RuntimeError(message["error"].get("message")))
                 else:
@@ -404,15 +440,18 @@ class PostOffice:
     """
 
     def __init__(self, run, swarm, db, price_list=None):
-        self.db = db
+        self.db, self.folder, self.price_list = db, run, price_list or {}
+        self.policies = swarm.get("policies") or {}
+        self.templates = {t["id"]: t for t in swarm.get("templates") or []}
+        self.shared = (swarm.get("swarm") or {}).get("shared") or []
+        self.max_agents = swarm.get("max_agents") or 8
         team = [spec["id"] for spec in swarm["agents"]]
         self.agents = {spec["id"]: Agent(spec, run, db, team) for spec in swarm["agents"]}
         everyone = {i: {"send": [t for t in team if t != i], "write": []} for i in team}
         self.grants = swarm["grants"] if "grants" in swarm else everyone  # runs from before policies: everyone
         self.start = swarm.get("start") or team
-        for agent in self.agents.values():
-            agent.price = (price_list or {}).get(agent.spec["model"])
-            agent.on_tokens = lambda agent=agent: self.check_budget(agent)
+        for agent in list(self.agents.values()):
+            self.enrol(agent)
             if agent.id not in self.start:
                 agent.state = "dormant"
         self.requests = {}  # message id -> (from, to): answers still owed
@@ -420,6 +459,90 @@ class PostOffice:
         self.warned = self.halted = False  # the whole swarm: 80% used / out of budget
         self.changed = asyncio.Event()
         self.turns = set()  # running turn tasks
+
+    def enrol(self, agent):
+        agent.price = self.price_list.get(agent.spec["model"])
+        agent.on_tokens = lambda: self.check_budget(agent)
+        spawn = self.grants[agent.id].get("spawn")
+        agent.templates = spawn["templates"] if spawn else []
+        agent.depth = spawn["depth"] if spawn and not agent.parent else agent.depth
+
+    def raw(self, policy_names):
+        """config.rights() on the frozen policies: send rules (ids or "*"), write, spawn."""
+        send, write, spawn = set(), set(), None
+        for name in policy_names or []:
+            policy = self.policies.get(name) or {}
+            send |= set(policy.get("send") or [])
+            write |= set(policy.get("write") or [])
+            if policy.get("spawn"):
+                s = policy["spawn"]
+                spawn = spawn or {"templates": set(), "max": 0, "depth": 0}
+                spawn["templates"] |= set(s["templates"])
+                spawn["max"], spawn["depth"] = max(spawn["max"], s["max"]), max(spawn["depth"], s["depth"])
+        return send, write, spawn
+
+    # ---- spawning
+
+    def spawn(self, parent, envelope):
+        """spawn_agent: create an agent from a template. It never gets more than its creator:
+        rights, generations below it, and budget (taken out of the creator's)."""
+        template = self.templates.get(envelope.get("spawn"))
+        name, task = envelope.get("name") or "", str(envelope.get("task") or "").strip()
+        grant = self.grants[parent.id].get("spawn")
+        cost = template["budget_tokens"] if template else 0
+        left = parent.budget - parent.tokens
+        why = (
+            "the swarm is out of budget" if self.halted else
+            f"{parent.id} was stopped" if parent.exhausted or parent.state == "failed" else
+            f"{parent.id} may not create agents" if not grant else
+            f"{parent.id} may not use a template called {envelope.get('spawn')!r}"
+            if not template or template["id"] not in grant["templates"] else
+            f"{parent.id} has already created {grant['max']}, its limit" if parent.spawned >= grant["max"] else
+            "agents it was created with can't create more (depth limit)" if parent.depth < 1 else
+            "a name is lowercase letters, digits and dashes" if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) else
+            f"there is already an agent called {name}" if name in self.agents else
+            f"the run already has {self.max_agents} agents, its limit" if len(self.agents) >= self.max_agents else
+            "no task given" if not task else
+            f"its budget ({cost:,} tokens) is more than {parent.id} has left ({left:,})" if cost >= left else None)
+        if why:
+            log(self.db, parent.id, "spawn_refused", name=name, template=envelope.get("spawn"), reason=why)
+            parent.inbox.append({"id": None, "from": name or "?", "to": parent.id, "kind": "refused", "request": None,
+                                 "text": f"spawn_agent({envelope.get('spawn')}, {name}) was refused: {why}", "wake": True})
+            return
+        # Its rights: what its template's policies say, cut down to what its creator has.
+        send, write, sub = self.raw(template.get("policies"))
+        mine = self.grants[parent.id]
+        can = {"send": [i for i in self.agents if ("*" in send or i in send) and (i in mine["send"] or i == parent.id)],
+               "write": [f for f in self.shared if f in write and f in mine["write"]], "spawn": None}
+        if parent.id not in can["send"]:
+            can["send"].append(parent.id)  # it can always talk to whoever created it
+        depth = min(sub["depth"], parent.depth - 1) if sub else 0
+        if sub and depth >= 1:
+            can["spawn"] = {"templates": sorted(sub["templates"] & set(grant["templates"])),
+                            "max": min(sub["max"], grant["max"]), "depth": depth}
+        team = [*self.agents, name]
+        spec = {**template, "id": name, "parent": parent.id, "template": template["id"],
+                "command": setup(self.folder, name, template["command"], can["write"]),
+                "prompt": template["prompt"].rstrip() + "\n\n" + where_things_are(
+                    self.folder, name, team, self.shared, can, self.start, self.templates, parent=parent.id)}
+        parent.budget -= cost  # its budget comes out of its creator's
+        parent.spawned += 1
+        parent.children.append(name)
+        self.grants[name] = can
+        self.grants[parent.id]["send"].append(name)
+        for other in list(self.agents.values()):  # "*" means everyone - including agents created later
+            if other.id != parent.id and "*" in self.raw(other.spec.get("policies"))[0]:
+                self.grants[other.id]["send"].append(name)
+        child = Agent(spec, self.folder, self.db, team)
+        child.depth, child.state = depth, "dormant"
+        self.agents[name] = child
+        self.enrol(child)
+        log(self.db, parent.id, "agent_spawned", child=name, template=template["id"], model=template["model"],
+            budget=cost, parent_budget=parent.budget, task=task)
+        self.publish()
+        # The task is an ordinary request from the creator: it starts the child, and the
+        # creator is guaranteed an answer (a reply, a receipt, or a failure).
+        self.accept(parent, {"id": f"{envelope.get('id')}-task", "to": name, "text": task, "expect_reply": True})
 
     # ---- mail in
 
@@ -431,7 +554,10 @@ class PostOffice:
             except (OSError, ValueError):
                 log(self.db, agent.id, "message_rejected", reason="unreadable", file=path.name)
             else:
-                self.accept(agent, envelope)
+                if "spawn" in envelope:
+                    self.spawn(agent, envelope)
+                else:
+                    self.accept(agent, envelope)
             path.unlink(missing_ok=True)  # recorded first, then removed
 
     def accept(self, sender, envelope):
@@ -533,7 +659,9 @@ class PostOffice:
         """Write who is busy, for mailbox.py to tell senders. Renamed into place: never half-written."""
         status = {a.id: {"state": a.state, "queued": len(a.inbox), "may_send": self.grants[a.id]["send"],
                          "may_reply": sorted(set(a.may_reply.values())),
-                         "waiting_on": sorted({to for asker, to in self.requests.values() if asker == a.id})}
+                         "waiting_on": sorted({to for asker, to in self.requests.values() if asker == a.id}),
+                         "spawn": a.templates and {"templates": a.templates, "depth": a.depth,
+                                                   "left": self.grants[a.id]["spawn"]["max"] - a.spawned}}
                   for a in self.agents.values()}
         path = next(iter(self.agents.values())).status
         temp = path.with_suffix(".tmp")
@@ -562,7 +690,7 @@ class PostOffice:
             if spent >= self.budget:
                 self.halted = True
                 log(self.db, None, "swarm_budget_exhausted", tokens=spent, budget=self.budget)
-                for other in self.agents.values():
+                for other in list(self.agents.values()):
                     if not other.exhausted:
                         self.cut_off(other, f"the swarm ran out of budget ({spent:,} of {self.budget:,} tokens)")
                 self.changed.set()
@@ -605,6 +733,8 @@ class PostOffice:
                     "" if m["wake"] else " - a note, no action needed")
                 lines.append(f"[{m['id']}] from {m['from']}{note}:")
                 lines += [f"│ {line}" for line in m["text"].splitlines()]
+            elif m["kind"] == "refused":
+                lines.append(f"· {m['text']}.")
             elif m["kind"] == "receipt":
                 lines.append(f"· {m['from']} ended its turn without replying to your [{m['request']}].")
             else:
@@ -647,6 +777,8 @@ class PostOffice:
         self.collect(agent)  # what it sent before the turn ended counts - before anything else
         if agent.exhausted:
             why = agent.cut
+        if agent.state == "failed":
+            why = why or "stopped"  # stopped from outside while it worked; fail() won't log it twice
         if why:
             self.fail(agent, why)  # fails every request still owed by it
         else:
@@ -669,7 +801,10 @@ class PostOffice:
     def fail(self, agent, why):
         if agent.state == "failed":
             return
+        busy = agent.state == "busy"
         agent.state = "failed"
+        if busy and getattr(agent, "session", None):
+            agent.send({"method": "session/cancel", "params": {"sessionId": agent.session}})
         if getattr(agent, "proc", None) and agent.proc.returncode is None:
             asyncio.get_running_loop().call_later(GRACE, lambda p=agent.proc: p.returncode is None and p.kill())
         log(self.db, agent.id, "agent_error", error=why)
@@ -677,6 +812,8 @@ class PostOffice:
             if asked == agent.id:
                 self.complete(request, "failure", f"{agent.id} failed ({why})")
         agent.inbox.clear()
+        for name in agent.children:  # what it created goes with it
+            self.fail(self.agents[name], f"{agent.id}, which created it, stopped")
 
     # ---- the whole run
 
@@ -692,9 +829,9 @@ class PostOffice:
 
         await asyncio.gather(*(open_one(a) for a in self.agents.values() if a.id in self.start))
         while True:
-            for agent in self.agents.values():
+            for agent in list(self.agents.values()):
                 self.collect(agent)
-            for agent in self.agents.values():
+            for agent in list(self.agents.values()):
                 if self.halted:
                     break  # out of budget: no new turns, only waiting for the running ones to stop
                 if agent.state == "dormant" and any(m["wake"] for m in agent.inbox):
@@ -734,12 +871,12 @@ class PostOffice:
             self.changed.set()
 
     async def close(self):
-        for agent in self.agents.values():
+        for agent in list(self.agents.values()):
             if agent.inbox:
                 log(self.db, agent.id, "unread", messages=[m["id"] for m in agent.inbox if m["id"]])
         for task in self.turns:
             task.cancel()
-        for agent in self.agents.values():
+        for agent in list(self.agents.values()):
             if agent.state == "dormant":
                 log(self.db, agent.id, "agent_done", stop="never started", turns=0, tokens=0)
                 agent.state = "done"
@@ -851,6 +988,11 @@ def describe(type_, data):
     if type_ == "turn_start" and data["turn"] > 1:
         woke = ", ".join(f"[{m}]" for m in data["messages"]) or "a notice"
         return f"\033[1m⏰ woken by {woke} (turn {data['turn']})\033[0m"
+    if type_ == "agent_spawned":
+        return (f"\033[1m✚ created {data['child']}\033[0m from template {data['template']} · {data['budget']:,} tokens "
+                f"(taken from its own: {data['parent_budget']:,} left)")
+    if type_ == "spawn_refused":
+        return f"\033[31m✚ spawn refused ({data['name'] or '?'}): {data['reason']}\033[0m"
     if type_ == "swarm_budget_warning":
         return f"\033[33m⚠ the swarm has used 80% of its budget ({data['tokens']:,} of {data['budget']:,} tokens)\033[0m"
     if type_ == "swarm_budget_exhausted":

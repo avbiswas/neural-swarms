@@ -277,3 +277,5 @@ blockquote.mail { margin: 6px 0 2px; padding: 4px 0 4px 12px; border-left: 2px s
 .tl-legend .rj { color: var(--bad); }
 .cut { stroke: var(--bad); stroke-width: 2.5; }
 .tl-legend .cutk { width: 3px; height: 12px; background: var(--bad); }
+.spawn { stroke-width: 2; stroke-dasharray: 2 3; }
+.spawn-mark { font-size: 12px; font-weight: 700; }

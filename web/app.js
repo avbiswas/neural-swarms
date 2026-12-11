@@ -20,7 +20,7 @@ const enc = encodeURIComponent;
 let S = fresh(null);
 function fresh(runId) {
   return { runId, source: null, timers: [], swarm: null, agents: {}, order: [], start: null, end: null, final: null,
-           files: [], view: null, dirty: false, msgs: {} };
+           files: [], view: null, dirty: false, msgs: {}, spawns: [] };
 }
 
 function agentFor(name) {
@@ -136,6 +136,15 @@ function onEvent(e) {
       break;
     }
     case "turn_end": a.state = "sleeping"; a.sleeps.push([e.ts, null]); a.now = "asleep · waiting for mail"; a.acts.push({ ts: e.ts, id: e.id, label: "… asleep" }); break;
+    case "agent_spawned": {  // a lane appears: its creator's budget shrinks by what it gave
+      const c = agentFor(e.child), t = S.swarm?.templates?.find((x) => x.id === e.template) || {};
+      Object.assign(c, { budget: e.budget, model: e.model, parent: a.name, state: "dormant", prompt: t.prompt || "", role: roleOf(t.prompt || "") });
+      a.budget = e.parent_budget;
+      S.spawns.push({ from: a.name, to: e.child, ts: e.ts });
+      a.acts.push({ ts: e.ts, id: e.id, label: `✚ created ${e.child} (${e.template})` });
+      break;
+    }
+    case "spawn_refused": a.rejects.push({ ts: e.ts, why: `spawn refused: ${e.reason}` }); break;
     case "message": {
       S.msgs[e.msg] = { id: e.msg, from: a.name, to: e.to, ts: e.ts, text: e.text, expect: e.expect_reply, re: e.in_reply_to, woke: null };
       a.acts.push({ ts: e.ts, id: e.id, label: `✉ → ${e.to}: ${plain(e.text)}` });
@@ -322,7 +331,7 @@ function showOverview() {
         <span><i class="dia"></i>permission</span>
         <span><i class="area"></i>tokens used</span><span><i class="dash"></i>budget</span>
         <span><svg width="22" height="10"><rect x="0" y="6" width="6" height="4" rx="1" fill="var(--paper)"/><path d="M3 8 C 9 8, 13 2, 19 2" class="lg-msg"/><circle cx="19" cy="2" r="1.8" fill="var(--ink)" stroke="var(--paper)"/></svg>message (sent → woke them)</span>
-        <span><i class="zz"></i>asleep</span><span><b class="rj">✕</b>send refused</span><span><i class="cutk"></i>out of budget</span>
+        <span><i class="zz"></i>asleep</span><span><b class="rj">✕</b>send refused</span><span><b>✚</b>created an agent</span><span><i class="cutk"></i>out of budget</span>
         <span><svg width="22" height="10"><path d="M1 9 C 9 9, 13 1, 21 1" class="lg-arc"/></svg>read another agent's work</span>
         <span><svg width="22" height="10"><path d="M1 9 C 9 9, 13 1, 21 1" class="lg-arc miss"/></svg>looked, nothing there yet</span>
       </div>
@@ -460,6 +469,14 @@ function drawTimeline() {
     mail += `<path class="msg ${m.re ? "reply" : ""}" stroke="${c}" d="M${x1} ${y1} C${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}"/>` +
       `<rect class="env" x="${x1 - 4}" y="${y1 - 3}" width="8" height="6" rx="1" fill="${c}"><title>[${m.id}] ${esc(m.from)} → ${esc(m.to)}: ${esc(m.text.slice(0, 200))}</title></rect>` +
       (m.woke ? `<circle cx="${x2}" cy="${y2}" r="3" fill="var(--ink)" stroke="${c}" stroke-width="1.6"/>` : "");
+  }
+  // spawns: a straight drop from the creator to the new lane, marked ✚
+  for (const sp of S.spawns) {
+    const i = names.indexOf(sp.from), j = names.indexOf(sp.to);
+    if (i < 0 || j < 0) continue;
+    const px = x(sp.ts), c = S.agents[sp.from].color;
+    mail += `<line class="spawn" stroke="${c}" x1="${px}" x2="${px}" y1="${mid(i)}" y2="${mid(j)}"/>` +
+      `<text class="spawn-mark" x="${px + 3}" y="${mid(j) - 4}" fill="${c}">✚<title>${esc(sp.from)} created ${esc(sp.to)}</title></text>`;
   }
   // with messages in the run, they are the story; file reads step back
   if (mail) arcs = `<g class="faded">${arcs}</g>`;
@@ -634,6 +651,8 @@ function appendEvent(ctx, e, replay = false) {
     }
     case "completion": if (e.how !== "reply") note("permission", `· your [${e.request}] to ${esc(e.by)}: <b>${esc(e.how)}</b> - ${esc(e.why)}`); break;
     case "message_rejected": note("error", `✉ rejected (to ${esc(e.to ?? "?")}): ${esc(e.reason)}`); break;
+    case "agent_spawned": note("msg out", `✚ <b>created ${esc(e.child)}</b> from template ${esc(e.template)} · ${k(e.budget)} tokens, taken from its own (${k(e.parent_budget)} left)<blockquote class="mail">${esc(e.task)}</blockquote>`); break;
+    case "spawn_refused": note("error", `✚ spawn refused (${esc(e.name || "?")}): ${esc(e.reason)}`); break;
     case "budget_warning": note("permission", `⚠ used 80% of its budget (${k(e.tokens)} of ${k(e.budget)} tokens)`); break;
     case "budget_exhausted": note("error", `■ out of budget: ${k(e.tokens)} of ${k(e.budget)} tokens - stopped`); break;
     case "turn_end": note("sleep", `… ended turn ${e.turn} · asleep until a message arrives`); break;

@@ -99,6 +99,41 @@ Pick a shape for the problem, and say which one when you show the user:
   work flows one way; start the first.
 - **Peers**: no policies; everyone starts and talks to anyone. Good for small
   teams that need lots of back-and-forth; noisier and costlier.
+- **Lead that hires**: when how many workers are needed depends on the work
+  (one per city, per file, per source), list one agent and describe the worker
+  as a *template*; the lead creates them while it runs. See "Templates".
+
+## Templates: agents created while the swarm runs
+
+```yaml
+policies:
+  editor:
+    write: [guide]
+    spawn: {templates: [writer], max: 4, depth: 1}   # up to 4 agents; they can't create more
+  writer: {write: [guide]}
+templates:                         # same fields as an agent; not started at launch
+  - id: writer
+    command: [neuralcode, --acp]
+    model: <exact id from the user>
+    budget_tokens: 60000           # taken out of its creator's budget when created
+    policies: [writer]
+    prompt: |
+      You write one section of ..., for the editor who created you. ...
+```
+
+- An agent with a `spawn` grant gets a `spawn_agent(template, name, task)` tool.
+  The new agent starts with the template's prompt plus the task, which arrives
+  as a request from its creator; its reply wakes the creator.
+- A created agent never gets more than its creator: its policies are cut down
+  to the creator's, its budget comes out of the creator's, and `depth` limits
+  how many generations deep it goes. If the creator stops, so do its agents.
+- A creator and the agents it creates can always message each other, so a
+  template's policies usually need no `send` at all.
+- Give the creator enough budget for itself *plus* every agent it may create
+  (`max` × the template's budget). The validator checks the rights and budget.
+- The template's prompt can't know the task; write it as a role ("you write one
+  city section ... in the format the editor asks for"), and put the specifics in
+  the lead's prompt ("create one writer per city, give each its city and format").
 
 The validator rejects a swarm where someone could never be reached from the
 starters, so check that every sleeping agent is someone's `send` target.
