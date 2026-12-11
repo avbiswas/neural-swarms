@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from config import Caps, SwarmConfig, grants, load, starters
+from config import Caps, SwarmConfig, grants, load, starters, total_budget
 
 
 def validate(config: SwarmConfig, caps: Caps, base: Path = Path(".")) -> list[str]:
@@ -31,9 +31,14 @@ def validate(config: SwarmConfig, caps: Caps, base: Path = Path(".")) -> list[st
     if len(config.agents) > caps.max_agents:
         problems.append(f"{len(config.agents)} agents, but the cap is {caps.max_agents}")
 
-    total = sum(a.budget_tokens for a in config.agents)
+    total = total_budget(config)
     if total > caps.max_total_tokens:
-        problems.append(f"budgets add up to {total:,} tokens, but the cap is {caps.max_total_tokens:,}")
+        what = "swarm.budget_tokens is" if config.swarm.budget_tokens else "budgets add up to"
+        problems.append(f"{what} {total:,} tokens, but the cap is {caps.max_total_tokens:,}")
+    for agent in config.agents:
+        if config.swarm.budget_tokens and agent.budget_tokens > config.swarm.budget_tokens:
+            problems.append(f"{agent.id}: budget_tokens {agent.budget_tokens:,} is more than the whole swarm's "
+                            f"({config.swarm.budget_tokens:,})")
 
     for agent in config.agents:
         if not shutil.which(agent.command[0]):
@@ -114,7 +119,9 @@ def main():
     if problems:
         print("\n".join(problems))
         sys.exit(1)
-    print(f"OK: {len(config.agents)} agents, {sum(a.budget_tokens for a in config.agents):,} tokens")
+    own = sum(a.budget_tokens for a in config.agents)
+    pool = f" (their own budgets add up to {own:,})" if own != total_budget(config) else ""
+    print(f"OK: {len(config.agents)} agents, {total_budget(config):,} tokens in total{pool}")
 
 
 if __name__ == "__main__":

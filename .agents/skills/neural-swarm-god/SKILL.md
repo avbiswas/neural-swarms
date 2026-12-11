@@ -25,8 +25,9 @@ launch it; the harness runs it.
    ```
    uv run validate.py control/swarm.yaml
    ```
-5. **Show the user** a short table (id, role in a few words, budget) and the
-   total budget, and ask if they want changes.
+5. **Show the user** a short table (id, role in a few words, starts at t=0?,
+   may message, budget), the swarm's total budget, and the shape you picked
+   (lead and workers / pipeline / peers). Ask if they want changes.
 6. **Launch it** once the user says go (or right away if they already asked you
    to launch):
    ```
@@ -43,38 +44,99 @@ launch it; the harness runs it.
 ```yaml
 name: short-kebab-name
 goal: "The problem, in the user's words"
+
+policies:                          # optional: named permissions (see "Who talks to whom")
+  lead:   {send: ["*"], write: [story]}
+  writer: {send: [], write: [story]}
+
+swarm:
+  shared: [story]                  # optional: folders every agent can read
+  start: [editor]                  # optional: who starts at t=0 (default: everyone)
+  budget_tokens: 300000            # optional: the whole swarm's limit (default: agents' budgets added up)
+
 agents:
-  - id: researcher                 # lowercase letters, digits, dashes; unique
+  - id: editor                     # lowercase letters, digits, dashes; unique
     command: [neuralcode, --acp]   # how to start the agent (an ACP agent over stdio)
     model: <exact id from the user>
-    budget_tokens: 200000          # tokens it may use in total, prompts included
-    prompt: |                      # OR prompt_file: prompts/researcher.md (relative to the yaml)
-      You are the researcher on a team of agents working on ...
-swarm:
-  shared: [story]                  # optional: folders every agent can read and write
+    budget_tokens: 200000          # this agent's own limit, across all its turns
+    policies: [lead]               # only if the file has policies; then every agent lists its own ([] is fine)
+    prompt: |                      # OR prompt_file: prompts/editor.md (relative to the yaml)
+      You are the editor on a team of agents working on ...
 ```
+
+## Where agents work
+
+Agents don't work in this repo. Each one gets its own empty folder inside the
+run, which it can write and every teammate can read. There is no git, no branch
+and no project to "integrate into", so don't say so in prompts.
+- When agents build **one thing together** (a library and its tests, a story,
+  a report), put it in a shared folder (`swarm.shared: [lib]`) and say in each
+  prompt which files it owns there ("write `lib/durations.py`"). With policies,
+  give `write` on that folder to the agents that produce it.
+- Drafts, notes and scratch work stay in an agent's own folder.
+
+## Who starts, and who talks to whom
+
+**`swarm.start`** lists the agents that get their prompt at t=0. Everyone else
+sleeps (no process, no cost) until the first message reaches them, and then
+starts with its prompt plus that message. Leave it out and everyone starts at
+once. Use it when one agent should hand out the work: start only that one.
+
+**`policies`** are named sets of permissions, attached to agents by name:
+- `send`: who it may *start* a conversation with (agent ids, or `"*"` for everyone).
+- `write`: which shared folders it may write. Everyone can read every shared
+  folder and every teammate's folder; an agent always writes its own folder.
+- Anyone may answer a message sent to it, once per message, even with
+  `send: []`. So a worker that only answers its lead needs no send rights.
+- No `policies:` at all means everyone may message everyone and write every
+  shared folder. Once the file has policies, every agent lists its own.
+
+Pick a shape for the problem, and say which one when you show the user:
+- **Lead and workers** (most tasks): `start: [lead]`; the lead has `send: ["*"]`,
+  workers have `send: []` and answer when asked. The lead's prompt says whom
+  to ask for what, and that it waits by ending its turn.
+- **Pipeline**: each agent may send only to the next (`send: [next-id]`), so
+  work flows one way; start the first.
+- **Peers**: no policies; everyone starts and talks to anyone. Good for small
+  teams that need lots of back-and-forth; noisier and costlier.
+
+The validator rejects a swarm where someone could never be reached from the
+starters, so check that every sleeping agent is someone's `send` target.
 
 ## Writing agent prompts
 
 Each agent starts knowing only its prompt. Say in it:
 - who it is and what it is responsible for, and what it is NOT responsible for
 - the swarm's overall goal, and who the other agents are (by id and role)
-- what "done" means for its part
+- whom it reports to or asks, and what it should send them ("reply with the
+  culprit and the file name"), and what "done" means for its part
 
-The harness adds the paths to the end of every prompt: the agent's own folder,
-its teammates' folders and the shared folders. So name a shared folder in a prompt
+The harness adds the rest to the end of every prompt: the agent's own folder,
+its teammates' folders, the shared folders and which it may write, who started
+at t=0, whom it may message, and its budget. So name a shared folder in a prompt
 ("write the outline to the shared `story` folder") and leave the paths out.
 
-Every agent also gets a `send_message` tool, and the harness tells it how to use
-it: to wait for a teammate it ends its turn and is woken when a message arrives.
-So a prompt can say who to tell or ask ("message `editor` when the outline is
-ready, with the culprit and the file name"), instead of telling it to check
-folders.
+Every agent has a `send_message` tool, and the harness tells it how to use it:
+to wait for a teammate it ends its turn and is woken when a message arrives.
+So a prompt says who to tell or ask, never "check the folder until it appears".
+A request (`expect_reply`) always gets an answer back: a reply, a note that
+the other agent ended its turn without replying, or that it failed.
 
 ## Budgets
 
-- A short task is 50k-200k tokens per agent; real coding work is 300k-1M.
-- The default caps are 8 agents and 2,000,000 tokens in total. The validator
-  rejects a file over them; don't work around a cap, tell the user instead.
+Two limits, both counted in tokens (prompts included), across every turn:
+- **Each agent's `budget_tokens`.** A short writing task is 50k-200k per agent;
+  an agent that writes or tests code needs 200k-500k, a coding lead 150k-300k.
+  Don't shrink budgets to look cheap: an agent that runs out mid-task wastes
+  everything it spent. At 80% the agent is told to wrap up; at 100% it is
+  stopped and anyone waiting on it is told it failed.
+- **The whole swarm's `swarm.budget_tokens`** (optional). When it runs out,
+  everyone stops and the run ends. Set it below the agents' budgets added up
+  when you want them to share a pool (no agent's own budget can be bigger than
+  it). Leave it out when the agents' budgets already add up to what the user
+  wants to spend.
+- The harness caps are 8 agents and 2,000,000 tokens for the whole swarm. The
+  validator rejects a file over them; don't work around a cap, tell the user.
+- In step 5, show each agent's budget and the swarm's total.
 
 The schema lives in `config.py` if you need the details.

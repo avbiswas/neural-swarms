@@ -39,7 +39,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from config import Caps, grants, load, starters
+from config import Caps, grants, load, starters, total_budget
 from validate import validate
 
 ROOT = Path(__file__).resolve().parent
@@ -92,6 +92,7 @@ def launch(path, caps=None):
     frozen = config.model_dump()
     can = frozen["grants"] = grants(config)  # what each agent may actually do, expanded once
     frozen["start"] = starters(config)
+    frozen["budget_tokens"] = total_budget(config)  # the whole swarm's
     for agent, spec in zip(config.agents, frozen["agents"]):
         if agent.prompt_file:
             spec["prompt"] = (path.parent / agent.prompt_file).read_text()
@@ -278,6 +279,7 @@ class Agent:
         self.usage = {}
         self.cost = 0.0
         self.warned = self.exhausted = False
+        self.cut = ""  # why it was stopped for budget: its own, or the swarm's
         self.on_tokens = lambda: None  # the post office checks the budget on every update
 
     async def open(self):
@@ -414,6 +416,8 @@ class PostOffice:
             if agent.id not in self.start:
                 agent.state = "dormant"
         self.requests = {}  # message id -> (from, to): answers still owed
+        self.budget = swarm.get("budget_tokens") or sum(a.budget for a in self.agents.values())
+        self.warned = self.halted = False  # the whole swarm: 80% used / out of budget
         self.changed = asyncio.Event()
         self.turns = set()  # running turn tasks
 
@@ -434,7 +438,7 @@ class PostOffice:
         to = envelope.get("to")
         reason = (
             "sent after it was stopped" if sender.state == "failed" else
-            "sent after its budget ran out" if sender.exhausted else
+            "sent after the budget ran out" if sender.exhausted else
             "no such teammate" if to not in self.agents else
             "can't message yourself" if to == sender.id else
             "empty" if not str(envelope.get("text") or "").strip() else
@@ -538,29 +542,57 @@ class PostOffice:
 
     # ---- budgets
 
+    def spent(self):
+        return sum(a.tokens for a in self.agents.values())
+
     def check_budget(self, agent):
-        """Called on every usage update. At 80%: a warning in its next prompt. At 100%: stop it."""
-        if not agent.budget or agent.exhausted:
-            return
-        if agent.tokens >= agent.budget:
-            self.collect(agent)  # what it sent before running out still goes...
-            agent.exhausted = True  # ...anything after is refused (see accept)
-            log(self.db, agent.id, "budget_exhausted", tokens=agent.tokens, budget=agent.budget)
-            if agent.state == "busy" and getattr(agent, "session", None):
-                agent.send({"method": "session/cancel", "params": {"sessionId": agent.session}})
-                proc = agent.proc
-                asyncio.get_running_loop().call_later(GRACE, lambda: proc.returncode is None and proc.kill())
-        elif not agent.warned and agent.tokens >= 0.8 * agent.budget:
-            agent.warned = True
-            log(self.db, agent.id, "budget_warning", tokens=agent.tokens, budget=agent.budget)
+        """Called on every usage update. At 80%: a warning in the next prompt. At 100%: stop.
+
+        Two limits: the agent's own, and the whole swarm's. Out of its own budget, one agent
+        stops; out of the swarm's, everyone does and no new turn starts."""
+        if agent.budget and not agent.exhausted:
+            if agent.tokens >= agent.budget:
+                log(self.db, agent.id, "budget_exhausted", tokens=agent.tokens, budget=agent.budget)
+                self.cut_off(agent, f"out of budget ({agent.tokens:,} of {agent.budget:,} tokens)")
+            elif not agent.warned and agent.tokens >= 0.8 * agent.budget:
+                agent.warned = True
+                log(self.db, agent.id, "budget_warning", tokens=agent.tokens, budget=agent.budget)
+        spent = self.spent()
+        if self.budget and not self.halted:
+            if spent >= self.budget:
+                self.halted = True
+                log(self.db, None, "swarm_budget_exhausted", tokens=spent, budget=self.budget)
+                for other in self.agents.values():
+                    if not other.exhausted:
+                        self.cut_off(other, f"the swarm ran out of budget ({spent:,} of {self.budget:,} tokens)")
+                self.changed.set()
+            elif not self.warned and spent >= 0.8 * self.budget:
+                self.warned = True
+                log(self.db, None, "swarm_budget_warning", tokens=spent, budget=self.budget)
+
+    def cut_off(self, agent, why):
+        """Stop an agent for budget. What it sent before still goes; anything after is refused."""
+        self.collect(agent)
+        agent.exhausted, agent.cut = True, why
+        if agent.state == "busy" and getattr(agent, "session", None):
+            agent.send({"method": "session/cancel", "params": {"sessionId": agent.session}})
+            proc = agent.proc
+            asyncio.get_running_loop().call_later(GRACE, lambda: proc.returncode is None and proc.kill())
 
     def budget_line(self, agent):
-        if not agent.budget:
-            return []
-        line = f"Budget: {agent.tokens:,} of {agent.budget:,} tokens used ({100 * agent.tokens // agent.budget}%)."
-        if agent.warned:
-            line += " You're close to your limit: finish your part now, or hand it off, before you are stopped."
-        return [line]
+        lines = []
+        if agent.budget:
+            line = f"Budget: {agent.tokens:,} of your {agent.budget:,} tokens used ({100 * agent.tokens // agent.budget}%)."
+            if agent.warned:
+                line += " You're close to your limit: finish your part now, or hand it off, before you are stopped."
+            lines.append(line)
+        if self.budget:
+            spent = self.spent()
+            line = f"The whole swarm: {spent:,} of {self.budget:,} tokens used ({100 * spent // self.budget}%)."
+            if self.warned:
+                line += " The team is close to its limit: wrap up now; everyone stops when it runs out."
+            lines.append(line)
+        return lines
 
     # ---- turns
 
@@ -614,7 +646,7 @@ class PostOffice:
             why = "timed out" if isinstance(failure, TimeoutError) else f"{type(failure).__name__}: {failure}"
         self.collect(agent)  # what it sent before the turn ended counts - before anything else
         if agent.exhausted:
-            why = f"out of budget ({agent.tokens:,} of {agent.budget:,} tokens)"
+            why = agent.cut
         if why:
             self.fail(agent, why)  # fails every request still owed by it
         else:
@@ -663,6 +695,8 @@ class PostOffice:
             for agent in self.agents.values():
                 self.collect(agent)
             for agent in self.agents.values():
+                if self.halted:
+                    break  # out of budget: no new turns, only waiting for the running ones to stop
                 if agent.state == "dormant" and any(m["wake"] for m in agent.inbox):
                     batch, agent.inbox = agent.inbox, []
                     agent.state = "starting"
@@ -677,6 +711,8 @@ class PostOffice:
                     self.start_turn(agent, self.wake_text(agent, batch), batch)
             busy = any(a.state in ("starting", "busy") for a in self.agents.values())
             mail = any(m["wake"] for a in self.agents.values() if a.state in ("idle", "dormant") for m in a.inbox)
+            if self.halted and not busy:
+                return  # out of budget, and everyone has stopped
             if not busy and not mail and not any(any(a.outbox.glob("*.json")) for a in self.agents.values()):
                 return  # quiescent: nobody working, nothing to deliver
             self.publish()
@@ -709,8 +745,8 @@ class PostOffice:
                 agent.state = "done"
             elif agent.state != "failed":
                 agent.state = "done"
-                log(self.db, agent.id, "agent_done", stop="quiescent", turns=agent.turns, tokens=agent.tokens,
-                    cost=round(agent.cost, 6))
+                log(self.db, agent.id, "agent_done", stop="out of budget" if agent.exhausted else "quiescent",
+                    turns=agent.turns, tokens=agent.tokens, cost=round(agent.cost, 6))
             await agent.close()
         self.publish()
 
@@ -738,7 +774,8 @@ async def run_swarm(run_id):
         if getattr(agent, "proc", None) and agent.proc.returncode is None:
             agent.proc.kill()
     spent = sum(a.cost for a in office.agents.values())
-    log(db, None, "run_done", stopped=stopped, outcome="stopped" if stopped else "quiescent",
+    outcome = "stopped" if stopped else "out of budget" if office.halted else "quiescent"
+    log(db, None, "run_done", stopped=stopped, outcome=outcome,
         tokens=sum(a.tokens for a in office.agents.values()), cost=round(spent, 6))
 
 
@@ -814,6 +851,10 @@ def describe(type_, data):
     if type_ == "turn_start" and data["turn"] > 1:
         woke = ", ".join(f"[{m}]" for m in data["messages"]) or "a notice"
         return f"\033[1m⏰ woken by {woke} (turn {data['turn']})\033[0m"
+    if type_ == "swarm_budget_warning":
+        return f"\033[33m⚠ the swarm has used 80% of its budget ({data['tokens']:,} of {data['budget']:,} tokens)\033[0m"
+    if type_ == "swarm_budget_exhausted":
+        return f"\033[31m■ the swarm is out of budget ({data['tokens']:,} of {data['budget']:,} tokens) - stopping everyone\033[0m"
     if type_ == "budget_warning":
         return f"\033[33m⚠ 80% of budget ({data['tokens']:,} of {data['budget']:,} tokens)\033[0m"
     if type_ == "budget_exhausted":
@@ -826,7 +867,9 @@ def describe(type_, data):
         return f"\033[31merror: {data['error']}\033[0m"
     if type_ == "run_done":
         spent = f" · {data.get('tokens', 0):,} tokens · ${data['cost']:.3f}" if data.get("cost") else ""
-        return ("stopped" if data["stopped"] else "quiescent: nobody working, no mail left") + spent
+        outcome = data.get("outcome") or ("stopped" if data["stopped"] else "quiescent")
+        return {"stopped": "stopped", "out of budget": "out of budget: everyone stopped"}.get(
+            outcome, "quiescent: nobody working, no mail left") + spent
     return None
 
 

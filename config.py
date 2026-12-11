@@ -5,7 +5,8 @@ it. Three parts:
 
   agents    who is in the swarm: how to start each one, its model, its budget,
             what it is told, and which policies it has
-  swarm     how they connect: folders they share, and who starts at t=0
+  swarm     how they connect: folders they share, who starts at t=0, and the
+            whole swarm's token budget
   policies  named permissions, attached to agents: who an agent may start a
             conversation with (send) and which shared folders it may write
 
@@ -47,6 +48,9 @@ class AgentConfig(Strict):
 class SwarmSettings(Strict):
     shared: list[Name] = []  # folders every agent can read (and write, unless policies say otherwise)
     start: list[Name] | None = Field(None, min_length=1)  # who gets a prompt at t=0; default: everyone
+    # Tokens the whole swarm may use. Default: the agents' budgets added up. Set it lower and
+    # the agents share a pool: each still has its own limit, and all of them stop at this one.
+    budget_tokens: int | None = Field(None, gt=0)
 
 
 class Policy(Strict):
@@ -89,6 +93,11 @@ def grants(config):
                 write |= set(policy.write)
         out[agent.id] = {"send": [i for i in ids if i in send], "write": [f for f in config.swarm.shared if f in write]}
     return out
+
+
+def total_budget(config):
+    """Tokens the whole swarm may use: swarm.budget_tokens, or every agent's budget added up."""
+    return config.swarm.budget_tokens or sum(a.budget_tokens for a in config.agents)
 
 
 def starters(config):
