@@ -44,6 +44,14 @@ def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> 
             problems.append(f"{agent.id}: budget_tokens {agent.budget_tokens:,} is more than the whole swarm's "
                             f"({config.swarm.budget_tokens:,})")
 
+    if config.environment:
+        first = config.environment.command[0]
+        if not shutil.which(first):
+            problems.append(f"environment {config.environment.name}: command '{first}' is not installed")
+        for part in [p for p in config.environment.command[1:] if p.endswith(".py")]:
+            where = Path(part) if Path(part).is_absolute() or base is None else base / part
+            if not where.is_file():
+                problems.append(f"environment {config.environment.name}: no file {where}")
     for agent in [*config.agents, *config.templates]:
         if Path(agent.command[0]).name not in COMMANDS:
             problems.append(f"{agent.id}: command '{agent.command[0]}' isn't allowed (allowed: {', '.join(COMMANDS)})")
@@ -51,8 +59,8 @@ def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> 
             problems.append(f"{agent.id}: command '{agent.command[0]}' is not installed")
         elif adapter(agent.command) in SANDBOXED and check_platform():
             problems.append(f"{agent.id}: {check_platform()}")
-        if agent.effort and adapter(agent.command) not in SANDBOXED:
-            problems.append(f"{agent.id}: effort is only for Claude Code and Codex agents")
+        if agent.effort and adapter(agent.command) not in (*SANDBOXED, "neuralcode"):
+            problems.append(f"{agent.id}: effort is only for neural-code, Claude Code and Codex agents")
         if agent.temperature is not None and adapter(agent.command) != "neuralcode":
             problems.append(f"{agent.id}: temperature is only for neural-code agents (Claude Code and Codex don't let you set it)")
         if agent.prompt_file and base is None:

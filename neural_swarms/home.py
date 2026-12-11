@@ -18,4 +18,4 @@ LOCK = HOME / "supervisor.lock"
 LOG = HOME / "supervisor.log"
 
 # The agent programs a swarm file may start (by name). Yours to widen; the swarm file can't.
-COMMANDS = [c.strip() for c in os.environ.get("NEURAL_SWARMS_COMMANDS", "neuralcode,claude-agent-acp,codex-acp").split(",") if c.strip()]
+COMMANDS = [c.strip() for c in os.environ.get("NEURAL_SWARMS_COMMANDS", "neuralcode,claude-agent-acp,codex-acp,claude,codex").split(",") if c.strip()]

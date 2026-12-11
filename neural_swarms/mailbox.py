@@ -14,15 +14,24 @@ records it, and delivers it - waking the recipient if it is idle. Nothing
 here blocks: to wait for an answer, the agent ends its turn.
 
 Standard library only: MCP over stdio is JSON-RPC, one message per line.
+
+For the `claude` CLI it also answers permission questions: Claude Code calls `approve`
+itself (--permission-prompt-tool) before an edit or a command, and the answer comes from
+the agent's grants (permissions.py), given here on the command line. Each decision is
+appended to .permissions.jsonl in the agent's folder, for the harness to log.
 """
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
 import uuid
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # run as a script: find the package
+from neural_swarms.permissions import decide, kind_of  # noqa: E402
 
 MAX_BYTES = 4000  # one message; put anything longer in a file and send the path
 ASKED = {}  # teammate -> when we last asked them something (until status.json catches up)
@@ -79,6 +88,27 @@ def spawn_tool(templates):
             "required": ["template", "name", "task"],
         },
     }
+
+
+APPROVE_TOOL = {
+    "name": "approve",
+    "description": "The harness's permission check. Claude Code calls it itself; don't call it yourself.",
+    "inputSchema": {"type": "object", "properties": {
+        "tool_name": {"type": "string"}, "input": {"type": "object"}, "tool_use_id": {"type": "string"}},
+        "required": ["tool_name", "input"]},
+}
+
+
+def approve(args, call):
+    """May the agent run this tool call? -> Claude Code's answer: allow (input unchanged) or deny."""
+    name, given = str(call.get("tool_name") or ""), call.get("input")
+    given = given if isinstance(given, dict) else {}
+    request = {"title": name, "rawInput": given}
+    allow, why = decide(request, args.cwd, args.roots, args.network)
+    with open(args.outbox.parent / ".permissions.jsonl", "a") as log:
+        log.write(json.dumps({"title": name, "kind": kind_of(request), "decision": "allow" if allow else "deny",
+                              "reason": why, "input": given}) + "\n")
+    return {"behavior": "allow", "updatedInput": given} if allow else {"behavior": "deny", "message": f"Not allowed: {why}."}
 
 
 SPAWNED = set()  # names we asked for that status.json may not show yet
@@ -180,6 +210,10 @@ def main():
     parser.add_argument("--team", required=True, type=lambda s: s.split(","))
     parser.add_argument("--status", required=True, type=Path)
     parser.add_argument("--templates", default="", type=lambda s: [t for t in s.split(",") if t])  # may spawn from
+    # Only for the `claude` CLI: answer its permission questions from these grants.
+    parser.add_argument("--roots", type=lambda s: [r for r in s.split(os.pathsep) if r])  # folders it may write
+    parser.add_argument("--cwd", default=".")
+    parser.add_argument("--network", action="store_true")
     args = parser.parse_args()
 
     for line in sys.stdin:
@@ -193,13 +227,17 @@ def main():
             result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                       "capabilities": {"tools": {}}, "serverInfo": {"name": "swarm", "version": "0.1"}}
         elif method == "tools/list":
-            result = {"tools": [tool(args.team, args.me)] + ([spawn_tool(args.templates)] if args.templates else [])}
+            result = {"tools": [tool(args.team, args.me)] + ([spawn_tool(args.templates)] if args.templates else [])
+                      + ([APPROVE_TOOL] if args.roots is not None else [])}
         elif method == "tools/call" and params.get("name") == "send_message":
             text, failed = send(args, params.get("arguments") or {})
             result = {"content": [{"type": "text", "text": text}], "isError": failed}
         elif method == "tools/call" and params.get("name") == "spawn_agent" and args.templates:
             text, failed = spawn(args, params.get("arguments") or {})
             result = {"content": [{"type": "text", "text": text}], "isError": failed}
+        elif method == "tools/call" and params.get("name") == "approve" and args.roots is not None:
+            answer = approve(args, params.get("arguments") or {})
+            result = {"content": [{"type": "text", "text": json.dumps(answer)}]}
         elif method == "ping":
             result = {}
         else:

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Annotated
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Name = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]  # also a folder name
 PROJECT = "project"  # the user's own folder, when launched with --project: a policy may grant `write: [project]`
@@ -41,9 +41,10 @@ class AgentConfig(Strict):
     prompt: str | None = None  # what it is told first...
     prompt_file: str | None = None  # ...or a file holding it (relative to the yaml)
     policies: list[Name] | None = None  # names from the top-level policies
-    effort: str | None = None  # Claude Code / Codex only: how hard it thinks (low, medium, high, ...)
+    effort: str | None = None  # how hard it thinks (low, medium, high, ...); for neural-code, OpenRouter's reasoning effort
     temperature: float | None = Field(None, ge=0, le=2)  # neural-code only: sampling temperature
     max_turns: int = Field(20, gt=0, le=200)  # its first turn plus every wake-up; a coordinator may need more
+    turn_minutes: int = Field(15, gt=0, le=180)  # how long one turn may run before it's stopped
 
     @model_validator(mode="after")
     def one_prompt(self):
@@ -77,6 +78,21 @@ class Policy(Strict):
     network: bool | None = None  # internet: on unless one of its policies says false
 
 
+class Environment(Strict):
+    """A world the agents act in: an MCP server the harness runs once for the whole run, outside
+    every sandbox. Each agent gets its tools next to send_message; a call arrives tagged with who
+    made it, so an agent can only act as itself. It keeps its state where no agent can read it,
+    and it can message agents (that wakes them), as `name`."""
+    name: Name  # its tools show up under this server name, and its messages come from it
+    command: list[str] = Field(min_length=1)  # e.g. [python3, market.py]; a relative file is next to the yaml
+
+    @field_validator("command", mode="before")
+    @classmethod
+    def words(cls, value):  # `--minutes, 30` in yaml is a number: it's a word on the command line
+        return [str(v) if isinstance(v, int | float) and not isinstance(v, bool) else v for v in value] \
+            if isinstance(value, list) else value
+
+
 class SwarmConfig(Strict):
     name: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")]  # becomes part of the run's folder name
     goal: str  # the problem, in the user's words
@@ -84,11 +100,14 @@ class SwarmConfig(Strict):
     swarm: SwarmSettings = SwarmSettings()
     policies: dict[Name, Policy] | None = None
     templates: list[AgentConfig] = []  # created while the swarm runs, by agents with a spawn grant
+    environment: Environment | None = None  # a world to act in, through MCP tools
 
     @model_validator(mode="after")
     def a_team(self):
         if len(self.agents) < 2 and not self.templates:  # a swarm is more than one agent
             raise ValueError("a swarm needs at least 2 agents, or 1 that creates others from templates")
+        if self.environment and self.environment.name in {a.id for a in [*self.agents, *self.templates]}:
+            raise ValueError(f"the environment and an agent are both called {self.environment.name}")
         return self
 
 

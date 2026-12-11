@@ -41,6 +41,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -48,7 +49,7 @@ from pydantic import ValidationError
 from .config import PROJECT, Caps, grants, load, starters, total_budget
 from .home import HEARTBEAT, HOME, LOCK, LOG, REQUESTS, RUNS
 from .permissions import respond
-from .sandbox import SANDBOXED, adapter_env, auth_method, home as adapter_home, session_settings, write_roots
+from .sandbox import ACP, SANDBOXED, adapter_env, auth_method, home as adapter_home, session_settings, write_roots
 from .sandbox import usage as adapter_usage
 from .sandbox import adapter as adapter_of
 from .sandbox import wrap as sandbox_wrap
@@ -125,6 +126,11 @@ def launch(path, caps=None, text=None, project=None):
     for template, spec in zip(config.templates, frozen["templates"]):
         if template.prompt_file:  # created later, from what the file said now
             spec["prompt"], spec["prompt_file"] = (path.parent / template.prompt_file).read_text(), None
+    if config.environment:  # a file named relative to the swarm file runs from where it is now
+        frozen["environment"]["command"] = [
+            str((path.parent / part).resolve()) if i and (path.parent / part).is_file() else part
+            for i, part in enumerate(config.environment.command)]
+        (run / "environment").mkdir()
     menu = {t["id"]: t for t in frozen["templates"]}
     ids = [a.id for a in config.agents]
     for agent, spec in zip(config.agents, frozen["agents"]):
@@ -133,7 +139,7 @@ def launch(path, caps=None, text=None, project=None):
             spec["prompt_file"] = None
         spec["prompt"] = spec["prompt"].rstrip() + "\n\n" + where_things_are(
             run, agent.id, ids, config.swarm.shared, can[agent.id], frozen["start"], menu, project=project,
-            private=config.swarm.private)
+            private=config.swarm.private) + in_the_world(config.environment and config.environment.name)
         spec["cwd"] = str(project) if PROJECT in can[agent.id]["write"] else None
         (run / "agents" / agent.id).mkdir(parents=True)
         spec["adapter"] = adapter_of(agent.command)  # what it is, before setup wraps the command
@@ -199,6 +205,16 @@ def setup(run, me, command, can, private=False, project=None):
     home = run / "homes" / me
     home.mkdir(parents=True, exist_ok=True)
     return [*command, "--settings", str(settings), "--home", str(home)]
+
+
+def in_the_world(name):
+    """The prompt's note on the environment, if the swarm has one."""
+    if not name:
+        return ""
+    return "\n".join(["", "", f"## The `{name}` environment", "",
+                      f"You act in a shared world through the tools of the `{name}` MCP server, next to send_message.",
+                      f"Messages from `{name}` come from that world, not from a teammate: don't reply to them with",
+                      "send_message, use its tools. Everything you need to know about it, its tools tell you."])
 
 
 def where_things_are(run, me, team, shared, can, start, templates, parent=None, project=None, private=False):
@@ -456,6 +472,8 @@ class Agent:
         self.folder.mkdir(parents=True, exist_ok=True)
         self.cwd = Path(spec["cwd"]) if spec.get("cwd") else self.folder  # the user's project, if it edits it
         self.outbox = self.folder / ".outbox"  # send_message writes here; only the harness reads it
+        self.world = None  # the environment's name, if the swarm has one (set by the PostOffice)
+        self.relay = self.folder / ".environment"  # its relay (envlink.py) passes requests through here
         (run / "logs").mkdir(exist_ok=True)
         self.stderr = open(run / "logs" / f"{self.id}.stderr", "w")  # noqa: SIM115 - the agent's own complaints
         self.pending = {}  # request id -> future
@@ -489,12 +507,14 @@ class Agent:
         kind = self.spec.get("adapter") or adapter_of(self.spec["command"])  # recorded at setup (command[0] may be
         # sandbox-exec by now); a run frozen before that was recorded has only neural-code's plain command
         self.kind, self.counted = kind, 0.0
-        if kind in SANDBOXED:  # its own home in the run; the model is chosen after session/new
+        if kind in ACP:  # its own home in the run; the model is chosen after session/new
             env = adapter_env(agent_env(), adapter_home(self.run, self.id), kind)
         else:
             env = {**agent_env(keys=kind == "neuralcode"), "MODEL": self.spec["model"]}
             if self.spec.get("temperature") is not None:
                 env["TEMPERATURE"] = str(self.spec["temperature"])
+            if self.spec.get("effort"):
+                env["REASONING_EFFORT"] = self.spec["effort"]
         self.proc = await asyncio.create_subprocess_exec(
             *command, cwd=self.cwd, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
@@ -510,9 +530,11 @@ class Agent:
         mailbox = {"name": "swarm", "command": sys.executable, "env": [], "args": [
             str(HERE / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
             "--status", str(self.status)] + (["--templates", ",".join(self.templates)] if self.templates else [])}
-        session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": [mailbox]})
+        servers = [mailbox] + ([{"name": self.world, "command": sys.executable, "env": [], "args": self.world_args()}]
+                               if self.world else [])
+        session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": servers})
         self.session = session["sessionId"]
-        if kind in SANDBOXED:  # never run some other model than the one asked for
+        if kind in ACP:  # never run some other model than the one asked for
             for method, params in session_settings(kind, session, self.spec["model"], self.spec.get("effort")):
                 await self.request(method, params)
 
@@ -526,7 +548,7 @@ class Agent:
     def count_tokens(self, every=2.0):
         """Claude Code and Codex don't report usage over ACP: read it from the logs in their home,
         at most every few seconds while they work, so the budget still holds mid-turn."""
-        if getattr(self, "kind", None) not in SANDBOXED or time.monotonic() - self.counted < every:
+        if getattr(self, "kind", None) not in ACP or time.monotonic() - self.counted < every:
             return
         self.counted = time.monotonic()
         session = adapter_usage(self.kind, adapter_home(self.run, self.id))
@@ -615,10 +637,349 @@ class Agent:
                 cost=round(self.cost, 6))
             self.on_tokens()
 
+    def world_args(self):
+        return [str(HERE / "envlink.py"), "--name", self.world, "--dir", str(self.relay)]
+
     def flush(self):
         if self.line.strip():
             log(self.db, self.id, "text", text=self.line)
         self.line = ""
+
+    def cancel(self):
+        """Stop the turn it is in (the post office kills it after a grace period if it doesn't)."""
+        self.send({"method": "session/cancel", "params": {"sessionId": self.session}})
+
+
+# The `claude` CLI's built-in tools a swarm agent needs. Its scheduling and notification tools
+# (CronCreate, ScheduleWakeup, ...) would live only inside one turn and silently never fire.
+CLAUDE_TOOLS = "Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TodoWrite,Task"
+
+
+class ClaudeAgent(Agent):
+    """The `claude` CLI itself, on your own login: one `claude -p` per turn, stream-json in and out.
+
+    The first turn starts the session with --session-id, later ones --resume it, so it remembers
+    everything. Each turn is one user message on stdin; it ends at the `result` event, and closing
+    stdin lets claude exit. Its permission questions go to the mailbox's `approve` tool
+    (--permission-prompt-tool), which answers from the agent's grants. Usage comes with every
+    model call, so the budget holds mid-turn, and the result says what the turn cost."""
+
+    async def open(self):
+        self.kind, self.session, self.started, self.seen = "claude", str(uuid.uuid4()), False, set()
+        self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+        self.decisions = self.folder / ".permissions.jsonl"  # the mailbox's approve answers, to log
+        self.decided = 0
+        roots = write_roots(self.run, self.id, self.grants.get("write", []), self.spec.get("cwd"))
+        mailbox = {"command": sys.executable, "args": [
+            str(HERE / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
+            "--status", str(self.status), "--roots", os.pathsep.join(map(str, roots)), "--cwd", str(self.cwd)]
+            + (["--network"] if self.grants.get("network") else [])
+            + (["--templates", ",".join(self.templates)] if self.templates else [])}
+        servers = {"swarm": mailbox}
+        if self.world:
+            servers[self.world] = {"command": sys.executable, "args": self.world_args()}
+        self.mcp = json.dumps({"mcpServers": servers})
+
+    async def prompt(self, text):
+        args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                "--model", self.spec["model"], "--tools", CLAUDE_TOOLS,
+                "--setting-sources", "project,local",  # the project's settings, not your own
+                "--mcp-config", self.mcp, "--strict-mcp-config",
+                "--allowedTools", "mcp__swarm__send_message,mcp__swarm__spawn_agent",
+                "--permission-mode", "default", "--permission-prompt-tool", "mcp__swarm__approve",
+                "--resume" if self.started else "--session-id", self.session]
+        if self.spec.get("effort"):
+            args += ["--effort", self.spec["effort"]]
+        # Your subscription, not an API key: claude -p would always prefer a key it finds. And
+        # nothing of a Claude Code session the supervisor was started from.
+        env = {k: v for k, v in agent_env().items()
+               if k not in ("CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") and not k.startswith("CLAUDE_CODE_")}
+        env |= adapter_env({}, adapter_home(self.run, self.id), "claude")
+        self.proc = await asyncio.create_subprocess_exec(
+            *self.spec["command"], *args, cwd=self.cwd, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, limit=16 * 1024 * 1024)
+        self.started = True
+        self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": text},
+                                           "parent_tool_use_id": None}) + "\n").encode())
+        await self.proc.stdin.drain()
+        result = None
+        async for raw in self.proc.stdout:
+            event = json.loads(raw)
+            self.on_event(event)
+            if event.get("type") == "result":
+                result = event
+                self.proc.stdin.close()  # the turn is over: claude exits
+        await self.proc.wait()
+        self.flush()
+        self.log_decisions()
+        if result is None:
+            raise RuntimeError(f"claude exited ({self.proc.returncode}) without finishing the turn")
+        if result.get("is_error"):
+            raise RuntimeError(result.get("result") or "; ".join(result.get("errors") or []) or result.get("subtype"))
+        return {"stopReason": result.get("stop_reason") or "end_turn"}
+
+    def on_event(self, event):
+        self.log_decisions()
+        kind = event.get("type")
+        if kind == "assistant":
+            message = event.get("message") or {}
+            for block in message.get("content") or []:
+                if block.get("type") == "text":
+                    for line in block.get("text", "").splitlines():
+                        log(self.db, self.id, "text", text=line)
+                elif block.get("type") == "tool_use":
+                    log(self.db, self.id, "tool_call", call=block.get("id"), title=block.get("name"), kind=None,
+                        input=block.get("input"))
+            self.count(message)
+        elif kind == "user":
+            content = (event.get("message") or {}).get("content")
+            for block in content if isinstance(content, list) else []:
+                if block.get("type") == "tool_result":
+                    output = block.get("content")
+                    if isinstance(output, list):
+                        output = "\n".join(part.get("text", "") for part in output if isinstance(part, dict))
+                    log(self.db, self.id, "tool_result", call=block.get("tool_use_id"),
+                        status="failed" if block.get("is_error") else "completed", output=str(output or "")[:2000])
+        elif kind == "result":
+            self.cost += event.get("total_cost_usd") or 0
+            log(self.db, self.id, "usage", used=None, session=self.usage, cost=round(self.cost, 6))
+
+    def count(self, message):
+        """One model call's usage. A call's content blocks come as separate events that repeat its
+        usage, so each message id counts once."""
+        use = message.get("usage")
+        if not use or message.get("id") in self.seen:
+            return
+        self.seen.add(message.get("id"))
+        cached = use.get("cache_read_input_tokens") or 0
+        self.usage["prompt_tokens"] += (use.get("input_tokens") or 0) + (use.get("cache_creation_input_tokens") or 0) + cached
+        self.usage["cached_tokens"] += cached
+        self.usage["completion_tokens"] += use.get("output_tokens") or 0
+        self.tokens = self.usage["prompt_tokens"] + self.usage["completion_tokens"]
+        log(self.db, self.id, "usage", used=None, session=dict(self.usage), cost=round(self.cost, 6))
+        self.on_tokens()
+
+    def log_decisions(self):
+        """The mailbox's answers to its permission questions, as permission events."""
+        try:
+            lines = self.decisions.read_text().splitlines()
+        except OSError:
+            return
+        for line in lines[self.decided:]:
+            try:
+                what = json.loads(line)
+            except ValueError:
+                break  # still being written
+            self.decided += 1
+            what.pop("input", None)
+            log(self.db, self.id, "permission", **what)
+
+    def cancel(self):
+        if getattr(self, "proc", None) and self.proc.returncode is None:
+            self.proc.terminate()
+
+    async def close(self):
+        if getattr(self, "proc", None) and self.proc.returncode is None:
+            self.proc.kill()
+
+
+class CodexAgent(ClaudeAgent):
+    """The `codex` CLI itself, on your own ChatGPT login: one `codex exec --json` per turn.
+
+    The first turn starts a thread, later ones `exec resume` it. Codex's own sandbox can't nest
+    inside ours, so it runs with none and never asks (our sandbox-exec is the fence: it writes
+    only its grants and ~/.codex). Your Codex config is ignored, so none of your MCP servers or
+    hooks come along: only the swarm's mailbox. Usage arrives at the end of each turn; on a
+    subscription it costs no money."""
+
+    async def open(self):
+        await super().open()
+        self.kind, self.session = "codex", None
+        self.mailbox = []  # the mailbox, and the environment's relay if there is one
+        for name, server in json.loads(self.mcp)["mcpServers"].items():
+            self.mailbox += ["-c", f"mcp_servers.{name}.command={json.dumps(server['command'])}",
+                             "-c", f"mcp_servers.{name}.args={json.dumps(server['args'])}",
+                             "-c", f"mcp_servers.{name}.default_tools_approval_mode=\"approve\""]
+
+    async def prompt(self, text):
+        args = ["exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-m", self.spec["model"],
+                "-s", "danger-full-access", "-c", "approval_policy=\"never\"", *self.mailbox]
+        if self.spec.get("effort"):
+            args += ["-c", f"model_reasoning_effort=\"{self.spec['effort']}\""]
+        args += ["resume", self.session, text] if self.session else [text]
+        env = {k: v for k, v in agent_env().items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME")}
+        env |= adapter_env({}, adapter_home(self.run, self.id), "codex")
+        self.proc = await asyncio.create_subprocess_exec(
+            *self.spec["command"], *args, cwd=self.cwd, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=self.stderr, limit=16 * 1024 * 1024)
+        done, failed = False, None
+        async for raw in self.proc.stdout:
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            kind = event.get("type")
+            if kind == "thread.started":
+                self.session = event.get("thread_id")
+            elif kind == "item.started" or kind == "item.completed":
+                self.on_item(kind, event.get("item") or {})
+            elif kind == "turn.completed":
+                done = True
+                self.count_turn(event.get("usage") or {})
+            elif kind in ("turn.failed", "error"):
+                failed = (event.get("error") or {}).get("message") or event.get("message") or kind
+        await self.proc.wait()
+        self.flush()
+        if failed and not done:
+            raise RuntimeError(failed)
+        if not done:
+            raise RuntimeError(f"codex exited ({self.proc.returncode}) without finishing the turn")
+        return {"stopReason": "end_turn"}
+
+    def on_item(self, kind, item):
+        what = item.get("type")
+        if what == "agent_message" and kind == "item.completed":
+            for line in (item.get("text") or "").splitlines():
+                log(self.db, self.id, "text", text=line)
+        elif what in ("reasoning", "error") or what == "agent_message":
+            return
+        elif kind == "item.started" or item.get("id") not in self.seen:
+            self.seen.add(item.get("id"))
+            title = item.get("command") or (f"{item.get('server')}.{item.get('tool')}" if item.get("tool") else what)
+            log(self.db, self.id, "tool_call", call=item.get("id"), title=title, kind=what,
+                input=item.get("arguments") or item.get("changes") or item.get("query"))
+        if kind == "item.completed" and what not in ("agent_message", "reasoning", "error"):
+            output = item.get("aggregated_output") or item.get("result") or item.get("error") or ""
+            log(self.db, self.id, "tool_result", call=item.get("id"),
+                status="failed" if item.get("status") == "failed" or (item.get("exit_code") or 0) != 0 else "completed",
+                output=str(output)[:2000])
+
+    def count_turn(self, use):
+        cached = use.get("cached_input_tokens") or 0
+        self.usage["prompt_tokens"] += use.get("input_tokens") or 0
+        self.usage["cached_tokens"] += cached
+        self.usage["completion_tokens"] += (use.get("output_tokens") or 0) + (use.get("reasoning_output_tokens") or 0)
+        self.tokens = self.usage["prompt_tokens"] + self.usage["completion_tokens"]
+        log(self.db, self.id, "usage", used=None, session=dict(self.usage), cost=0.0)
+        self.on_tokens()
+
+
+def agent_for(spec):
+    """The class that drives an agent: the `claude` or `codex` CLI, or an ACP agent."""
+    return {"claude": ClaudeAgent, "codex": CodexAgent}.get(spec.get("adapter"), Agent)
+
+
+class World:
+    """The swarm's environment: one MCP server over stdio for the whole run, started by the
+    harness outside every sandbox, so its state is out of the agents' reach.
+
+    Agents reach it through their relay (envlink.py): a request lands in the agent's folder, we
+    pass it on with `_meta["swarm/caller"]` set to that agent - the folder it came from, never
+    what it says - and write the answer back. Plain MCP, plus two extras:
+      - it may send `swarm/send {to, text}`: a message to an agent, from the world (it wakes them)
+      - we send it `swarm/stopped {agent}` when an agent stops for good, so it doesn't wait on it
+    It is started with `--dir <run>/environment` (its own folder) and `--agents a,b,c`."""
+
+    def __init__(self, spec, run, db, on_message):
+        self.name, self.command, self.run, self.db = spec["name"], spec["command"], run, db
+        self.folder, self.on_message = run / "environment", on_message
+        self.pending, self.counter, self.proc, self.calls = {}, 0, None, set()
+        self.last = time.time()  # when it last said or heard anything
+
+    async def open(self, agents, everyone):
+        """everyone: a function giving the agents now in the run (spawned ones too), for the relay loop."""
+        self.folder.mkdir(exist_ok=True)
+        with open(self.run / "logs" / f"{self.name}.stderr", "ab") as errors:
+            self.proc = await asyncio.create_subprocess_exec(
+                *self.command, "--dir", str(self.folder), "--agents", ",".join(agents), cwd=self.folder,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, limit=16 * 1024 * 1024)
+        self.reader = asyncio.create_task(self.read())
+        result, error = await self.request("initialize", {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "neural-swarms", "version": "0.1"}})
+        if error:
+            raise RuntimeError(f"the environment didn't start: {error}")
+        self.notify("notifications/initialized", {})
+        log(self.db, self.name, "environment_start", command=self.command, server=result.get("serverInfo"))
+        self.pump = asyncio.create_task(self.relay_all(everyone))
+
+    async def relay_all(self, everyone):
+        """Its own loop, not the PostOffice's: agents list its tools while they are still starting."""
+        while self.proc.returncode is None:
+            for agent in everyone():
+                self.relay(agent)
+            await asyncio.sleep(0.05)
+
+    def notify(self, method, params):
+        if self.proc and self.proc.returncode is None:
+            self.last = time.time()
+            self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n").encode())
+
+    async def request(self, method, params):
+        self.counter += 1
+        answer = asyncio.get_running_loop().create_future()
+        self.pending[self.counter] = answer
+        self.last = time.time()
+        self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": self.counter, "method": method,
+                                           "params": params}) + "\n").encode())
+        await self.proc.stdin.drain()
+        return await answer
+
+    async def read(self):
+        try:
+            async for raw in self.proc.stdout:
+                self.last = time.time()
+                try:
+                    message = json.loads(raw)
+                except ValueError:
+                    continue
+                if message.get("id") in self.pending:
+                    self.pending.pop(message["id"]).set_result((message.get("result"), message.get("error")))
+                elif message.get("method") == "swarm/send":
+                    params = message.get("params") or {}
+                    self.on_message(params.get("to"), str(params.get("text") or ""))
+        finally:  # it stopped: nobody waits forever
+            for answer in self.pending.values():
+                if not answer.done():
+                    answer.set_result((None, {"code": -32000, "message": "the environment stopped"}))
+            self.pending.clear()
+            log(self.db, self.name, "environment_stopped", code=self.proc.returncode)
+
+    def relay(self, agent):
+        """Pass on what the agent's relay left in its folder."""
+        for path in sorted((agent.relay / "out").glob("*.json")):
+            taken = path.with_suffix(".taken")
+            try:
+                path.rename(taken)  # once only
+            except OSError:
+                continue
+            task = asyncio.create_task(self.call(agent, taken))
+            self.calls.add(task)
+            task.add_done_callback(self.calls.discard)
+
+    async def call(self, agent, path):
+        try:
+            asked = json.loads(path.read_text())
+            params = dict(asked.get("params") or {})
+            params["_meta"] = {**(params.get("_meta") or {}), "swarm/caller": agent.id}
+            result, error = await self.request(str(asked.get("method")), params)
+        except (OSError, ValueError, TypeError) as failure:
+            result, error = None, {"code": -32602, "message": f"unreadable request: {failure}"}
+        path.unlink(missing_ok=True)
+        answer = agent.relay / "in" / path.with_suffix(".json").name
+        answer.parent.mkdir(parents=True, exist_ok=True)
+        temp = answer.with_suffix(".tmp")
+        temp.write_text(json.dumps({"error": error} if error else {"result": result}))
+        temp.rename(answer)  # the relay sees all of it or nothing
+
+    async def close(self):
+        if getattr(self, "pump", None):
+            self.pump.cancel()
+        if self.proc and self.proc.returncode is None:
+            self.proc.stdin.close()
+            try:
+                await asyncio.wait_for(self.proc.wait(), 5)
+            except TimeoutError:
+                self.proc.kill()
 
 
 class PostOffice:
@@ -650,8 +1011,11 @@ class PostOffice:
         self.private = bool((swarm.get("swarm") or {}).get("private"))
         self.project = swarm.get("project")
         self.max_agents = swarm.get("max_agents") or 8
+        world = swarm.get("environment")
+        self.env_name = world["name"] if world else None
+        self.world = World(world, run, db, self.from_world) if world else None
         team = [spec["id"] for spec in swarm["agents"]]
-        self.agents = {spec["id"]: Agent(spec, run, db, team) for spec in swarm["agents"]}
+        self.agents = {spec["id"]: agent_for(spec)(spec, run, db, team) for spec in swarm["agents"]}
         everyone = {i: {"send": [t for t in team if t != i], "write": []} for i in team}
         self.grants = swarm["grants"] if "grants" in swarm else everyone  # runs from before policies: everyone
         self.start = swarm.get("start") or team
@@ -667,6 +1031,7 @@ class PostOffice:
 
     def enrol(self, agent):
         agent.price = self.price_list.get(agent.spec["model"])
+        agent.world = self.env_name
         agent.grants = self.grants[agent.id]
         agent.on_tokens = lambda: self.check_budget(agent)
         spawn = self.grants[agent.id].get("spawn")
@@ -737,7 +1102,7 @@ class PostOffice:
                                  project=self.project),
                 "prompt": template["prompt"].rstrip() + "\n\n" + where_things_are(
                     self.folder, name, team, self.shared, can, self.start, self.templates, parent=parent.id,
-                    project=self.project, private=self.private),
+                    project=self.project, private=self.private) + in_the_world(self.env_name),
                 "cwd": self.project if PROJECT in can["write"] else None}
         parent.budget -= cost  # its budget comes out of its creator's
         parent.spawned += 1
@@ -747,7 +1112,7 @@ class PostOffice:
         for other in list(self.agents.values()):  # "*" means everyone - including agents created later
             if other.id != parent.id and "*" in self.raw(other.spec.get("policies"))[0]:
                 self.grants[other.id]["send"].append(name)
-        child = Agent(spec, self.folder, self.db, team)
+        child = agent_for(spec)(spec, self.folder, self.db, team)
         child.depth, child.state = depth, "dormant"
         self.agents[name] = child
         self.enrol(child)
@@ -848,6 +1213,20 @@ class PostOffice:
             return None, f"several messages from {to} this turn: say which one with in_reply_to"
         return None, None
 
+    def from_world(self, to, text):
+        """A message from the environment: like a teammate's, but nobody can answer it with send_message."""
+        if to not in self.agents or not text.strip():
+            log(self.db, self.env_name, "message_rejected", to=to, reason="no such agent" if to not in self.agents else "empty")
+            return
+        cur = self.db.execute(
+            "insert into messages (ts, sender, recipient, client_id, text, expect_reply, in_reply_to)"
+            " values (?, ?, ?, ?, ?, ?, ?)", (time.time(), self.env_name, to, uuid.uuid4().hex, text, False, None))
+        message = {"id": cur.lastrowid, "from": self.env_name, "to": to, "text": text, "expect_reply": False,
+                   "kind": "message", "in_reply_to": None, "wake": True}
+        log(self.db, self.env_name, "message", msg=message["id"], to=to, text=text, expect_reply=False,
+            in_reply_to=None, wake=True)
+        self.deliver(message)
+
     def deliver(self, message):
         recipient = self.agents[message["to"]]
         if recipient.state in ("done", "failed"):
@@ -917,9 +1296,10 @@ class PostOffice:
         self.collect(agent)
         agent.exhausted, agent.cut = True, why
         if agent.state == "busy" and getattr(agent, "session", None):
-            agent.send({"method": "session/cancel", "params": {"sessionId": agent.session}})
-            proc = agent.proc
-            asyncio.get_running_loop().call_later(GRACE, lambda: proc.returncode is None and proc.kill())
+            agent.cancel()
+            proc = getattr(agent, "proc", None)
+            if proc:
+                asyncio.get_running_loop().call_later(GRACE, lambda: proc.returncode is None and proc.kill())
 
     def budget_line(self, agent):
         lines = []
@@ -984,7 +1364,7 @@ class PostOffice:
     async def turn(self, agent, text):
         why = None
         try:
-            result = await asyncio.wait_for(agent.prompt(text), TURN_TIMEOUT)
+            result = await asyncio.wait_for(agent.prompt(text), 60 * (agent.spec.get("turn_minutes") or TURN_TIMEOUT // 60))
         except Exception as failure:  # noqa: BLE001 - one broken agent doesn't end the swarm
             agent.flush()
             why = "timed out" if isinstance(failure, TimeoutError) else f"{type(failure).__name__}: {failure}"
@@ -1018,10 +1398,12 @@ class PostOffice:
         busy = agent.state == "busy"
         agent.state = "failed"
         if busy and getattr(agent, "session", None):
-            agent.send({"method": "session/cancel", "params": {"sessionId": agent.session}})
+            agent.cancel()
         if getattr(agent, "proc", None) and agent.proc.returncode is None:
             asyncio.get_running_loop().call_later(GRACE, lambda p=agent.proc: p.returncode is None and p.kill())
         log(self.db, agent.id, "agent_error", error=why)
+        if self.world:
+            self.world.notify("swarm/stopped", {"agent": agent.id})
         for request, (_, asked) in list(self.requests.items()):
             if asked == agent.id:
                 self.complete(request, "failure", f"{agent.id} failed ({why})")
@@ -1041,6 +1423,13 @@ class PostOffice:
             else:
                 self.start_turn(agent, agent.spec["prompt"] + "\n\n" + "\n".join(self.budget_line(agent)), [])
 
+        if self.world:
+            try:
+                await asyncio.wait_for(self.world.open(list(self.agents), lambda: list(self.agents.values())),
+                                       STARTUP_TIMEOUT)
+            except Exception as failure:  # noqa: BLE001 - no world, nothing to do
+                log(self.db, self.env_name, "environment_error", error=f"{type(failure).__name__}: {failure}")
+                return
         await asyncio.gather(*(open_one(a) for a in self.agents.values() if a.id in self.start))
         while True:
             for agent in list(self.agents.values()):
@@ -1065,8 +1454,10 @@ class PostOffice:
             mail = any(m["wake"] for a in self.agents.values() if a.state in ("idle", "dormant") for m in a.inbox)
             if self.halted and not busy:
                 return  # out of budget, and everyone has stopped
-            if not busy and not mail and not any(any(a.outbox.glob("*.json")) for a in self.agents.values()):
-                return  # quiescent: nobody working, nothing to deliver
+            world_busy = self.world and (self.world.calls or time.time() - self.world.last < 2)
+            if not busy and not mail and not world_busy and not any(
+                    any(a.outbox.glob("*.json")) for a in self.agents.values()):
+                return  # quiescent: nobody working, nothing to deliver, the world has gone quiet
             self.publish()
             self.changed.clear()
             try:
@@ -1100,6 +1491,8 @@ class PostOffice:
                 log(self.db, agent.id, "agent_done", stop="out of budget" if agent.exhausted else "quiescent",
                     turns=agent.turns, tokens=agent.tokens, cost=round(agent.cost, 6))
             await agent.close()
+        if self.world:
+            await self.world.close()
         self.publish()
 
 

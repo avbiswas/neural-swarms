@@ -78,13 +78,19 @@ swarm:
   budget_tokens: 300000            # optional: the whole swarm's limit (default: agents' budgets added up)
   private: false                   # optional: true = agents can't read each other's folders
 
+environment:                       # optional: a world the agents act in (see "Environments")
+  name: market                     # its tools appear as the `market` MCP server; its messages come from `market`
+  command: [python3, market.py]    # an MCP server over stdio; a relative file is next to the yaml
+
 agents:
   - id: editor                     # lowercase letters, digits, dashes; unique
     command: [neuralcode, --acp]   # how to start the agent (an ACP agent over stdio)
     model: <exact id from the user>
     budget_tokens: 200000          # this agent's own limit, across all its turns
     temperature: 0.8               # optional, neural-code only: more varied answers (default: the model's)
+    effort: low                    # optional: how hard it thinks (neural-code: OpenRouter's reasoning effort)
     max_turns: 20                  # optional: turns it may take (first + each wake-up); raise for a busy coordinator
+    turn_minutes: 15               # optional: how long one turn may run; raise for long jobs like training
     policies: [lead]               # only if the file has policies; then every agent lists its own ([] is fine)
     prompt: |                      # OR prompt_file: prompts/editor.md (relative to the yaml)
       You are the editor on a team of agents working on ...
@@ -133,6 +139,19 @@ once. Use it when one agent should hand out the work: start only that one.
 - `read`: shared folders it may read, when the swarm is private (see below).
 - `network: false`: no internet. Agents have it by default; turn it off when
   an agent must work only from what it's given. Writes stay fenced either way.
+
+**Environments.** For a game, a market or a simulation, don't make an agent
+run the world: write it as an MCP server and name it in `environment:`. The
+harness runs one copy for the whole run, outside every sandbox, and every
+agent gets its tools next to `send_message`. Each call arrives with
+`params._meta["swarm/caller"]` set to the agent that made it, so nobody can
+act as someone else, and its state stays out of the agents' reach. Besides
+plain MCP it may print `{"jsonrpc": "2.0", "method": "swarm/send", "params":
+{"to": <agent>, "text": ...}}` to message an agent (that wakes it), and it is
+sent `swarm/stopped {agent}` when an agent stops for good. It is started with
+`--dir <its own folder in the run> --agents a,b,c`. Usually pair it with
+`private: true`. Examples to copy: the `environments/` folder of the
+neural-swarms repo (`mcp.py` holds the plumbing).
 
 **Private swarms.** `swarm: {private: true}` stops agents reading each other's
 folders: each sees only its own folder and the shared folders its policies

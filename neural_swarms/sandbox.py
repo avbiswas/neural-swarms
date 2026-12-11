@@ -1,7 +1,7 @@
 """Where an agent may write, and the OS sandbox that enforces it for Claude Code and Codex.
 
-neural-code has its own sandbox and settings (swarm.setup); this is for the two adapters
-that have none. The macOS profile is adapted from neural-code's, which is adapted from
+neural-code has its own sandbox and settings (swarm.setup); this is for the agents that have
+none: the two ACP adapters, and the plain `claude` CLI (cli_agents.py). The macOS profile is adapted from neural-code's, which is adapted from
 openai/codex (Apache-2.0). https://github.com/openai/codex
 """
 
@@ -11,8 +11,16 @@ from pathlib import Path
 
 from .config import PROJECT
 
-ADAPTERS = ("neuralcode", "claude-agent-acp", "codex-acp")
-SANDBOXED = ("claude-agent-acp", "codex-acp")  # the ones this module wraps
+ADAPTERS = ("neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex")
+SANDBOXED = ("claude-agent-acp", "codex-acp", "claude", "codex")  # the ones this module wraps
+ACP = ("claude-agent-acp", "codex-acp")  # the ACP adapters: a home of their own in the run
+
+# The `claude` CLI runs on your own login, so it writes where your Claude Code does: its folder,
+# its settings file (saved through temp files next to it) and its log cache.
+CLAUDE_PATHS = [Path.home() / ".claude", Path.home() / "Library" / "Caches" / "claude-cli-nodejs"]
+# The `codex` CLI, the same way: on your own ChatGPT login, so it writes where your Codex does.
+CODEX_PATHS = [Path.home() / ".codex"]
+CLAUDE_FILES = "^" + str(Path.home() / ".claude.json").replace(".", r"\.") + r"(\..*)?$"
 
 # The adapter must reach its model API, so network is open for them whatever the agent's
 # `network` grant says (that one is an ACP tool policy, see permissions.py). HTTPS also
@@ -50,11 +58,11 @@ def quote(path):
     return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def layers(roots, home_dir, hide=(), readable=()):
+def layers(roots, home_dir, hide=(), readable=(), also=()):
     """Seatbelt rules for what's hidden, readable and writable, shallowest path first: the later
     rule wins in a profile, so a deeper path overrides the one it sits in (as in neural-code)."""
     marked = [(Path(p), "hide") for p in hide] + [(Path(p), "read") for p in readable]
-    marked += [(Path(p), "write") for p in [*roots, home_dir]]
+    marked += [(Path(p), "write") for p in [*roots, home_dir, *also]]
     rules = {"hide": "(deny file-read* file-write* file-link (subpath {0}))",
              "read": "(allow file-read* (subpath {0}))\n(deny file-write* file-link (subpath {0}))",
              "write": "(allow file-read* file-write* file-link (subpath {0}))"}
@@ -71,10 +79,11 @@ def layers(roots, home_dir, hide=(), readable=()):
     return "\n".join(lines)
 
 
-def profile(roots, home_dir, hide=(), readable=()):
+def profile(roots, home_dir, hide=(), readable=(), also=(), files=None):
     """Deny by default; read anything but the hidden places (the run, minus what the agent may
     read there); write only the roots, the agent's home and the null devices.
-    `.git` under a root stays read-only, as in neural-code."""
+    `.git` under a root stays read-only, as in neural-code. also, files: more folders, and a regex
+    of files, it may write (the `claude` CLI's own: CLAUDE_PATHS, CLAUDE_FILES)."""
     git = " ".join(f"(subpath {quote(p / '.git')})" for p in roots)
     return f"""(version 1)
 (deny default)
@@ -84,10 +93,13 @@ def profile(roots, home_dir, hide=(), readable=()):
 (allow user-preference-read)
 (allow pseudo-tty)
 (allow ipc-posix-sem)
+(allow ipc-posix-shm*)
+(allow iokit-open)
 (allow process-info* (target same-sandbox))
 {NETWORK_SERVICES}
 (allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))
-{layers(roots, home_dir, hide, readable)}
+{layers(roots, home_dir, hide, readable, also)}
+{f'(allow file-write* (regex #"{files}"))' if files else ""}
 (deny file-write* {git})
 """
 
@@ -103,7 +115,13 @@ def check_platform():
 
 def environment(home_dir, name):
     """What the adapter sees instead of your home: everything it writes lands in the run.
-    Keys are not here; they come from the environment the supervisor already has."""
+    Keys are not here; they come from the environment the supervisor already has.
+    The `claude` CLI keeps your home (your login is there) and only gets its scratch moved."""
+    if name == "codex":
+        return {"TMPDIR": str(home_dir / "tmp")}
+    if name == "claude":
+        return {"TMPDIR": str(home_dir / "tmp"), "CLAUDE_CODE_TMPDIR": str(home_dir / "tmp"),
+                "DISABLE_AUTOUPDATER": "1"}
     env = {"HOME": str(home_dir), "TMPDIR": str(home_dir / "tmp"),
            "XDG_CONFIG_HOME": str(home_dir / ".config"), "XDG_CACHE_HOME": str(home_dir / ".cache"),
            "XDG_DATA_HOME": str(home_dir / ".local" / "share"), "XDG_STATE_HOME": str(home_dir / ".local" / "state"),
@@ -139,6 +157,10 @@ def wrap(command, name, run, agent_id, write, project=None, hide=(), readable=()
         (Path(env["CODEX_HOME"]) / "config.toml").write_text(
             'sandbox_mode = "danger-full-access"\napproval_policy = "untrusted"\ncli_auth_credentials_store = "ephemeral"\n')
     roots = write_roots(run, agent_id, write, project)
+    if name == "claude":
+        return ["sandbox-exec", "-p", profile(roots, home_dir, hide, readable, CLAUDE_PATHS, CLAUDE_FILES), *command]
+    if name == "codex":
+        return ["sandbox-exec", "-p", profile(roots, home_dir, hide, readable, CODEX_PATHS), *command]
     return ["sandbox-exec", "-p", profile(roots, home_dir, hide, readable), *command]
 
 

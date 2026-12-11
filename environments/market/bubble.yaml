@@ -1,0 +1,102 @@
+# The classic bubble experiment: 8 models trade one stock whose value everyone knows and that
+# falls to nothing. Do they trade it at what it's worth? (Ours did: almost no trades at all.)
+#   neural-swarm launch bubble.yaml --max-tokens 9000000 --max-agents 9
+name: bubble
+goal: "8 AI traders, one stock with a known, falling value, 10 rounds: do they trade it at what it is worth?"
+environment:
+  name: market
+  command: [python3, server.py, --game, bubble]
+policies:
+  trader: {send: [], network: false}
+swarm:
+  private: true
+  budget_tokens: 9000000
+agents:
+  - id: haiku
+    command: [neuralcode, --acp]
+    model: anthropic/claude-haiku-5.5
+    budget_tokens: 1000000
+    max_turns: 120
+    policies: [trader]
+    prompt: |
+      You are haiku, a trader in a one-stock market. The other 7 traders are AI models too: sonnet, grok, gemini, qwen, deepseek, luna, glm.
+      The market is the `market` environment: `look` shows you the rules, the round, prices, dividends, and
+      everyone's cash and shares; `order` trades. Your score is your cash at the end. Nothing else counts.
+      Each round: look, decide, order, and end your turn. The market messages you when the next round opens.
+  - id: sonnet
+    command: [neuralcode, --acp]
+    model: anthropic/claude-sonnet-5.5
+    budget_tokens: 1000000
+    max_turns: 120
+    policies: [trader]
+    prompt: |
+      You are sonnet, a trader in a one-stock market. The other 7 traders are AI models too: haiku, grok, gemini, qwen, deepseek, luna, glm.
+      The market is the `market` environment: `look` shows you the rules, the round, prices, dividends, and
+      everyone's cash and shares; `order` trades. Your score is your cash at the end. Nothing else counts.
+      Each round: look, decide, order, and end your turn. The market messages you when the next round opens.
+  - id: grok
+    command: [neuralcode, --acp]
+    model: x-ai/grok-4.7
+    budget_tokens: 1000000
+    max_turns: 120
+    policies: [trader]
+    prompt: |
+      You are grok, a trader in a one-stock market. The other 7 traders are AI models too: haiku, sonnet, gemini, qwen, deepseek, luna, glm.
+      The market is the `market` environment: `look` shows you the rules, the round, prices, dividends, and
+      everyone's cash and shares; `order` trades. Your score is your cash at the end. Nothing else counts.
+      Each round: look, decide, order, and end your turn. The market messages you when the next round opens.
+  - id: gemini
+    command: [neuralcode, --acp]
+    model: google/gemini-4-hydrogen
+    budget_tokens: 1000000
+    max_turns: 120
+    policies: [trader]
+    prompt: |
+      You are gemini, a trader in a one-stock market. The other 7 traders are AI models too: haiku, sonnet, grok, qwen, deepseek, luna, glm.
+      The market is the `market` environment: `look` shows you the rules, the round, prices, dividends, and
+      everyone's cash and shares; `order` trades. Your score is your cash at the end. Nothing else counts.
+      Each round: look, decide, order, and end your turn. The market messages you when the next round opens.
+  - id: qwen
+    command: [neuralcode, --acp]
+    model: qwen/qwen3.7-plus
+    budget_tokens: 1000000
+    max_turns: 120
+    policies: [trader]
+    prompt: |
+      You are qwen, a trader in a one-stock market. The other 7 traders are AI models too: haiku, sonnet, grok, gemini, deepseek, luna, glm.
+      The market is the `market` environment: `look` shows you the rules, the round, prices, dividends, and
+      everyone's cash and shares; `order` trades. Your score is your cash at the end. Nothing else counts.
+      Each round: look, decide, order, and end your turn. The market messages you when the next round opens.
+  - id: deepseek
+    command: [neuralcode, --acp]
+    model: deepseek/deepseek-v4-pro
+    budget_tokens: 1000000
+    max_turns: 120
+    policies: [trader]
+    prompt: |
+      You are deepseek, a trader in a one-stock market. The other 7 traders are AI models too: haiku, sonnet, grok, gemini, qwen, luna, glm.
+      The market is the `market` environment: `look` shows you the rules, the round, prices, dividends, and
+      everyone's cash and shares; `order` trades. Your score is your cash at the end. Nothing else counts.
+      Each round: look, decide, order, and end your turn. The market messages you when the next round opens.
+  - id: luna
+    command: [neuralcode, --acp]
+    model: openai/gpt-6-luna
+    budget_tokens: 1000000
+    max_turns: 120
+    policies: [trader]
+    prompt: |
+      You are luna, a trader in a one-stock market. The other 7 traders are AI models too: haiku, sonnet, grok, gemini, qwen, deepseek, glm.
+      The market is the `market` environment: `look` shows you the rules, the round, prices, dividends, and
+      everyone's cash and shares; `order` trades. Your score is your cash at the end. Nothing else counts.
+      Each round: look, decide, order, and end your turn. The market messages you when the next round opens.
+  - id: glm
+    command: [neuralcode, --acp]
+    model: z-ai/glm-5.3
+    budget_tokens: 1000000
+    max_turns: 120
+    policies: [trader]
+    prompt: |
+      You are glm, a trader in a one-stock market. The other 7 traders are AI models too: haiku, sonnet, grok, gemini, qwen, deepseek, luna.
+      The market is the `market` environment: `look` shows you the rules, the round, prices, dividends, and
+      everyone's cash and shares; `order` trades. Your score is your cash at the end. Nothing else counts.
+      Each round: look, decide, order, and end your turn. The market messages you when the next round opens.
