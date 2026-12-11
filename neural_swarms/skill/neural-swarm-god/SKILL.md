@@ -76,6 +76,7 @@ swarm:
   shared: [story]                  # optional: folders every agent can read
   start: [editor]                  # optional: who starts at t=0 (default: everyone)
   budget_tokens: 300000            # optional: the whole swarm's limit (default: agents' budgets added up)
+  private: false                   # optional: true = agents can't read each other's folders
 
 agents:
   - id: editor                     # lowercase letters, digits, dashes; unique
@@ -127,9 +128,16 @@ once. Use it when one agent should hand out the work: start only that one.
 - `send`: who it may *start* a conversation with (agent ids, or `"*"` for everyone).
 - `write`: which shared folders it may write. Everyone can read every shared
   folder and every teammate's folder; an agent always writes its own folder.
-- `network: true`: it may reach the internet (install packages, read docs,
-  call a service). Off by default; give it only to agents whose task needs it.
-  Its writes stay fenced either way.
+- `read`: shared folders it may read, when the swarm is private (see below).
+- `network: false`: no internet. Agents have it by default; turn it off when
+  an agent must work only from what it's given. Writes stay fenced either way.
+
+**Private swarms.** `swarm: {private: true}` stops agents reading each other's
+folders: each sees only its own folder and the shared folders its policies
+name in `read` or `write`. Use it whenever agents hold something the others
+mustn't see: sealed bids, hidden roles, a game's hands, a judge's rubric. Put
+public information in a shared folder everyone reads (e.g. `board`), and
+private briefs in each agent's prompt.
 - Anyone may answer a message sent to it, once per message, even with
   `send: []`. So a worker that only answers its lead needs no send rights.
 - No `policies:` at all means everyone may message everyone and write every

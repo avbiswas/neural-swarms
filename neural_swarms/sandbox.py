@@ -50,10 +50,21 @@ def quote(path):
     return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def profile(roots, home_dir):
-    """Deny by default; read anything; write only the roots, the agent's home and the null devices.
+def layers(roots, home_dir, hide=(), readable=()):
+    """Seatbelt rules for what's hidden, readable and writable, shallowest path first: the later
+    rule wins in a profile, so a deeper path overrides the one it sits in (as in neural-code)."""
+    marked = [(Path(p), "hide") for p in hide] + [(Path(p), "read") for p in readable]
+    marked += [(Path(p), "write") for p in [*roots, home_dir]]
+    rules = {"hide": "(deny file-read* file-write* file-link (subpath {0}))",
+             "read": "(allow file-read* (subpath {0}))\n(deny file-write* file-link (subpath {0}))",
+             "write": "(allow file-read* file-write* file-link (subpath {0}))"}
+    return "\n".join(rules[kind].format(quote(p)) for p, kind in sorted(marked, key=lambda m: len(m[0].parts)))
+
+
+def profile(roots, home_dir, hide=(), readable=()):
+    """Deny by default; read anything but the hidden places (the run, minus what the agent may
+    read there); write only the roots, the agent's home and the null devices.
     `.git` under a root stays read-only, as in neural-code."""
-    writable = " ".join(f"(subpath {quote(p)})" for p in [*roots, home_dir])
     git = " ".join(f"(subpath {quote(p / '.git')})" for p in roots)
     return f"""(version 1)
 (deny default)
@@ -65,7 +76,8 @@ def profile(roots, home_dir):
 (allow ipc-posix-sem)
 (allow process-info* (target same-sandbox))
 {NETWORK_SERVICES}
-(allow file-write* {writable} (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))
+(allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))
+{layers(roots, home_dir, hide, readable)}
 (deny file-write* {git})
 """
 
@@ -99,7 +111,7 @@ def adapter_env(base, home_dir, name):
     return {**{k: v for k, v in base.items() if k != "CLAUDECODE"}, **environment(home_dir, name)}
 
 
-def wrap(command, name, run, agent_id, write, project=None):
+def wrap(command, name, run, agent_id, write, project=None, hide=(), readable=()):
     """sandbox-exec argv for an adapter. No shell string: the program and its arguments go
     through as they are. Creates the agent's home (and, for Codex, its settings)."""
     why = check_platform()
@@ -117,7 +129,7 @@ def wrap(command, name, run, agent_id, write, project=None):
         (Path(env["CODEX_HOME"]) / "config.toml").write_text(
             'sandbox_mode = "danger-full-access"\napproval_policy = "untrusted"\ncli_auth_credentials_store = "ephemeral"\n')
     roots = write_roots(run, agent_id, write, project)
-    return ["sandbox-exec", "-p", profile(roots, home_dir), *command]
+    return ["sandbox-exec", "-p", profile(roots, home_dir, hide, readable), *command]
 
 
 def auth_method(methods, env):

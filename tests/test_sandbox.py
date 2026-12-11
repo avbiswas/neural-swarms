@@ -62,9 +62,9 @@ def test_write_roots(run, tmp_path):
 
 
 def writable(text):
-    """The paths in the profile's file-write* allow rule."""
-    line = next(l for l in text.splitlines() if l.startswith("(allow file-write*"))
-    return [part.split('"')[1] for part in line.split("(subpath ")[1:]]
+    """The paths the profile lets the agent write (its write layers), in profile order."""
+    return [line.split('"')[1] for line in text.splitlines()
+            if line.startswith("(allow file-read* file-write* file-link (subpath ")]
 
 
 def test_profile_writes_only_roots_and_home(run, tmp_path):
@@ -156,7 +156,7 @@ def test_keys_are_never_written_to_the_run(run, monkeypatch, on_mac):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-needle")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-needle")
     for name in ("claude-agent-acp", "codex-acp"):
-        argv = swarm.setup(run, "me", [name], [], True)
+        argv = swarm.setup(run, "me", [name], {"write": [], "network": True})
         assert "needle" not in " ".join(argv)
     for path in run.rglob("*"):
         if path.is_file():
@@ -211,23 +211,25 @@ def test_codex_settings_leave_its_mode_alone():
 
 def test_setup_neuralcode_as_before(run, tmp_path):
     program = fake_program(tmp_path / "bin", "neuralcode")
-    argv = swarm.setup(run, "me", [str(program), "--acp"], ["notes", "project"], False, project=str(tmp_path))
+    argv = swarm.setup(run, "me", [str(program), "--acp"], {"write": ["notes", "project"], "network": False}, project=str(tmp_path))
     assert argv == [str(program), "--acp", "--settings", str(run / "settings" / "me.json"), "--home", str(run / "homes" / "me")]
     folders = [str(run / "agents" / "me"), str(run / "shared" / "notes")]  # the project is its cwd, not an entry
     assert json.loads((run / "settings" / "me.json").read_text()) == {
         "permissions": {"write_paths": folders, "bash": {"*": "allow"}},
-        "sandbox": {"write_paths": folders, "network": False}}
+        "sandbox": {"write_paths": folders, "network": False,
+                    # the whole run is hidden (all of ~/.neural-swarms, when the run is in there) but the agents' folders (not private) and readable shared ones
+                    "deny_read": [str(run.resolve())], "allow_read": [str(run.resolve() / "agents")]}}
     assert (run / "homes" / "me").is_dir() and not (run / "homes" / "me" / "tmp").exists()
 
 
 def test_setup_other_commands_untouched(run, tmp_path):
     program = fake_program(tmp_path / "bin", "something")
-    assert swarm.setup(run, "me", [str(program), "-x"], []) == [str(program), "-x"]
+    assert swarm.setup(run, "me", [str(program), "-x"], {"write": []}) == [str(program), "-x"]
 
 
 def test_setup_wraps_adapters(run, tmp_path, on_mac):
     program = fake_program(tmp_path / "bin", "codex-acp")
-    argv = swarm.setup(run, "me", [str(program), "--flag"], ["notes"], True)
+    argv = swarm.setup(run, "me", [str(program), "--flag"], {"write": ["notes"], "network": True})
     assert argv[:2] == ["sandbox-exec", "-p"] and argv[3:] == [str(program), "--flag"]
     assert not (run / "settings").exists()  # neural-code's settings are not for them
 

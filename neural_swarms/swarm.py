@@ -132,11 +132,12 @@ def launch(path, caps=None, text=None, project=None):
             spec["prompt"] = (path.parent / agent.prompt_file).read_text()
             spec["prompt_file"] = None
         spec["prompt"] = spec["prompt"].rstrip() + "\n\n" + where_things_are(
-            run, agent.id, ids, config.swarm.shared, can[agent.id], frozen["start"], menu, project=project)
+            run, agent.id, ids, config.swarm.shared, can[agent.id], frozen["start"], menu, project=project,
+            private=config.swarm.private)
         spec["cwd"] = str(project) if PROJECT in can[agent.id]["write"] else None
         (run / "agents" / agent.id).mkdir(parents=True)
         spec["adapter"] = adapter_of(agent.command)  # what it is, before setup wraps the command
-        spec["command"] = setup(run, agent.id, agent.command, can[agent.id]["write"], can[agent.id]["network"],
+        spec["command"] = setup(run, agent.id, agent.command, can[agent.id], config.swarm.private,
                                 project=spec["cwd"])
     (run / "swarm.json").write_text(json.dumps(frozen, indent=2))
     (run / "swarm.yaml").write_text(text)  # exactly what was launched
@@ -149,7 +150,19 @@ def launch(path, caps=None, text=None, project=None):
     return run_id
 
 
-def setup(run, me, command, write, network=False, project=None):
+def hiding(run, me, can, private):
+    """What an agent may not read, and what it may read in there anyway. All of ~/.neural-swarms
+    is hidden - other runs, launch requests, and in its own run the event log, the other agents'
+    homes (their transcripts) and settings, the launched file with everyone's prompts - except
+    the agents' folders (only its own when the swarm is private) and the shared folders its grant
+    reads. Hiding whole folders, not a list of files, also covers agents spawned later."""
+    run = Path(run).resolve()
+    readable = [] if private else [run / "agents"]
+    readable += [run / "shared" / name for name in can.get("read", [])]
+    return [HOME.resolve() if HOME.resolve() in run.parents else run], readable
+
+
+def setup(run, me, command, can, private=False, project=None):
     """The command that starts an agent, after giving neural-code its settings and home.
 
     neural-code may write only inside its own folder; the settings let it write the
@@ -161,8 +174,10 @@ def setup(run, me, command, write, network=False, project=None):
     Claude Code and Codex have no sandbox of their own: they run under sandbox-exec, with a home
     inside the run (see sandbox.py). Their `network` grant is a tool policy, not a kernel one."""
     command = [shutil.which(command[0]) or command[0], *command[1:]]  # the installed program, found now
+    write, network = can["write"], can.get("network", True)
+    hide, readable = hiding(run, me, can, private)
     if adapter_of(command) in SANDBOXED:
-        return sandbox_wrap(command, adapter_of(command), run, me, write, project)
+        return sandbox_wrap(command, adapter_of(command), run, me, write, project, hide=hide, readable=readable)
     if Path(command[0]).name != "neuralcode":
         return command
     # Its own folder in the run (its outbox is there, even when it works in the project), and the
@@ -175,14 +190,15 @@ def setup(run, me, command, write, network=False, project=None):
     # its own never-list (rm, git push/reset/clean, curl, ...) still holds.
     settings.write_text(json.dumps(
         {"permissions": {"write_paths": folders, "bash": {"*": "allow"}},
-         "sandbox": {"write_paths": folders, "network": bool(network)}},
+         "sandbox": {"write_paths": folders, "network": bool(network),
+                     "deny_read": [str(p) for p in hide], "allow_read": [str(p) for p in readable]}},
         indent=2))
     home = run / "homes" / me
     home.mkdir(parents=True, exist_ok=True)
     return [*command, "--settings", str(settings), "--home", str(home)]
 
 
-def where_things_are(run, me, team, shared, can, start, templates, parent=None, project=None):
+def where_things_are(run, me, team, shared, can, start, templates, parent=None, project=None, private=False):
     """The part of every prompt the harness writes: where things are, and who you may talk to.
 
     team: every agent that exists now. can: this agent's grants. templates: what may be
@@ -199,14 +215,21 @@ def where_things_are(run, me, team, shared, can, start, templates, parent=None, 
         lines += [f"You are `{me}`. Your folder is {run / 'agents' / me}/ - your working directory. Keep your own work there."]
         if project:
             lines += ["", f"The user's project is {project}/. You can read it, not change it."]
-    if can.get("network"):
+    if can.get("network", True):
         lines += ["", "You have internet access (to download packages, read docs, call services)."]
-    lines += ["", "Your teammates. You can read their folders, not write in them:"]
-    lines += [f"- `{o}`: {run / 'agents' / o}/" for o in others]
-    if shared:
-        lines += ["", "Shared folders - everyone can read them:"]
+    else:
+        lines += ["", "You have no internet access."]
+    readable = can.get("read", shared)
+    if private:
+        lines += ["", "Your teammates. Their folders are private: you can't read them, and they can't read yours:"]
+        lines += [f"- `{o}`" for o in others]
+    else:
+        lines += ["", "Your teammates. You can read their folders, not write in them:"]
+        lines += [f"- `{o}`: {run / 'agents' / o}/" for o in others]
+    if [s for s in shared if s in readable]:
+        lines += ["", "Shared folders you can read:" if private else "Shared folders - everyone can read them:"]
         lines += [f"- {run / 'shared' / name}/" + (" (you can write here)" if name in can["write"] else " (read only for you)")
-                  for name in shared]
+                  for name in shared if name in readable]
     if parent:
         lines += ["", f"`{parent}` created you for a task: it's the message below. Reply to `{parent}` when you're done."]
     elif len(start) == len(team):
@@ -619,6 +642,7 @@ class PostOffice:
         self.policies = swarm.get("policies") or {}
         self.templates = {t["id"]: t for t in swarm.get("templates") or []}
         self.shared = (swarm.get("swarm") or {}).get("shared") or []
+        self.private = bool((swarm.get("swarm") or {}).get("private"))
         self.project = swarm.get("project")
         self.max_agents = swarm.get("max_agents") or 8
         team = [spec["id"] for spec in swarm["agents"]]
@@ -645,19 +669,20 @@ class PostOffice:
         agent.depth = spawn["depth"] if spawn and not agent.parent else agent.depth
 
     def raw(self, policy_names):
-        """config.rights() on the frozen policies: send rules (ids or "*"), write, spawn, network."""
-        send, write, spawn, network = set(), set(), None, False
+        """config.rights() on the frozen policies: send rules (ids or "*"), write, spawn, network, read."""
+        send, write, read, spawn, network = set(), set(), set(), None, True
         for name in policy_names or []:
             policy = self.policies.get(name) or {}
             send |= set(policy.get("send") or [])
             write |= set(policy.get("write") or [])
-            network = network or bool(policy.get("network"))
+            read |= set(policy.get("read") or []) | set(policy.get("write") or [])
+            network = network and policy.get("network") is not False
             if policy.get("spawn"):
                 s = policy["spawn"]
                 spawn = spawn or {"templates": set(), "max": 0, "depth": 0}
                 spawn["templates"] |= set(s["templates"])
                 spawn["max"], spawn["depth"] = max(spawn["max"], s["max"]), max(spawn["depth"], s["depth"])
-        return send, write, spawn, network
+        return send, write, spawn, network, read
 
     # ---- spawning
 
@@ -688,11 +713,12 @@ class PostOffice:
                                  "text": f"spawn_agent({envelope.get('spawn')}, {name}) was refused: {why}", "wake": True})
             return
         # Its rights: what its template's policies say, cut down to what its creator has.
-        send, write, sub, network = self.raw(template.get("policies"))
+        send, write, sub, network, read = self.raw(template.get("policies"))
         mine = self.grants[parent.id]
         can = {"send": [i for i in self.agents if ("*" in send or i in send) and (i in mine["send"] or i == parent.id)],
                "write": [f for f in [*self.shared, PROJECT] if f in write and f in mine["write"]], "spawn": None,
-               "network": network and mine.get("network", False)}
+               "network": network and mine.get("network", True),
+               "read": [f for f in self.shared if f in mine.get("read", self.shared) and (f in read or not self.private)]}
         if parent.id not in can["send"]:
             can["send"].append(parent.id)  # it can always talk to whoever created it
         depth = min(sub["depth"], parent.depth - 1) if sub else 0
@@ -702,11 +728,11 @@ class PostOffice:
         team = [*self.agents, name]
         spec = {**template, "id": name, "parent": parent.id, "template": template["id"],
                 "adapter": adapter_of(template["command"]),
-                "command": setup(self.folder, name, template["command"], can["write"], can["network"],
+                "command": setup(self.folder, name, template["command"], can, self.private,
                                  project=self.project),
                 "prompt": template["prompt"].rstrip() + "\n\n" + where_things_are(
                     self.folder, name, team, self.shared, can, self.start, self.templates, parent=parent.id,
-                    project=self.project),
+                    project=self.project, private=self.private),
                 "cwd": self.project if PROJECT in can["write"] else None}
         parent.budget -= cost  # its budget comes out of its creator's
         parent.spawned += 1
