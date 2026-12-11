@@ -1,37 +1,42 @@
 """The swarm harness: launch a swarm, get an ID, follow it.
 
-  uv run swarm.py up                       the supervisor + web view at http://localhost:8642 (run it once, in a terminal)
-  uv run swarm.py launch control/swarm.yaml   validate, ask the supervisor to start it, print its ID
-  uv run swarm.py watch <id>               stream what every agent is doing
-  uv run swarm.py ls                       every run and how it's doing
-  uv run swarm.py stop <id>                stop a run
+  neural-swarm init                       install the neural-swarm-god skill for Claude Code and neural-code
+  neural-swarm validate swarm.yaml        check a swarm file (or - for stdin)
+  neural-swarm launch swarm.yaml          validate, start it, print its ID (- reads the file from stdin)
+      --project .                         agents with `write: [project]` edit this folder directly
+  neural-swarm wait <id> [--timeout 240]  wait for it to finish, then print what happened (--json for agents)
+  neural-swarm watch <id>                 stream what every agent is doing
+  neural-swarm ls                         every run and how it's doing
+  neural-swarm stop <id>                  stop a run
+  neural-swarm up | down                 the supervisor + web view at http://localhost:8642 (launch starts it for you)
 
-If you are an agent: run `launch` and hand the user the ID. Never start the
-supervisor (`up`) yourself; the user runs it in their own terminal. `launch`
-starts no processes - it only writes a request file and returns.
+Everything lives in ~/.neural-swarms (see home.py), never in your project.
 
-Why a supervisor? The neural-swarm-god agent runs `launch` from inside its own sandbox (no
-network, writes only in the repo), and child processes inherit a sandbox. So
-`launch` only drops a request in control/requests/, and the supervisor - which
-you started, outside any sandbox - starts the harness for it.
+Why a supervisor? Whoever launches a swarm - you, or an agent like the neural-swarm-god -
+may be sandboxed, and child processes inherit a sandbox. So `launch` only drops a request
+in ~/.neural-swarms/requests/, and the supervisor - a background process outside any
+sandbox - starts the harness for it. If none is running, `launch` starts one.
 
 Agents talk with one tool, send_message (mailbox.py). To wait, an agent ends
 its turn; the PostOffice below wakes it with a new prompt when mail arrives.
 The run ends when nobody is working and no mail is left.
 
 Everything a run does lands in runs/<id>/events.db. The harness is the only
-writer; every view (watch now, tmux and the web later) just reads it.
+writer; every view (watch, wait, the web page) just reads it.
 
-Also usable from Python:  from swarm import launch;  run_id = launch("control/swarm.yaml")
+Also usable from Python:  from neural_swarms.swarm import launch;  run_id = launch("swarm.yaml")
 """
 
 import argparse
 import asyncio
+import fcntl
 import json
 import os
 import re
 import secrets
+import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -40,13 +45,11 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from config import Caps, grants, load, starters, total_budget
-from validate import validate
+from .config import PROJECT, Caps, grants, load, starters, total_budget
+from .home import HEARTBEAT, HOME, LOCK, LOG, REQUESTS, RUNS
+from .validate import validate
 
-ROOT = Path(__file__).resolve().parent
-RUNS = ROOT / "runs"
-REQUESTS = ROOT / "control" / "requests"
-HEARTBEAT = ROOT / "control" / "supervisor.alive"
+HERE = Path(__file__).resolve().parent  # where this package is installed
 
 
 # ---------------------------------------------------------------- the log
@@ -70,12 +73,28 @@ def log(db, agent, type_, **data):
 
 # ---------------------------------------------------------------- launch
 
-def launch(path, caps=None):
-    """Validate a swarm file, ask the supervisor to start it, return its ID."""
+def launch(path, caps=None, text=None, project=None):
+    """Validate a swarm file, ask the supervisor to start it, return its ID.
+
+    text: the file's contents (e.g. from stdin); then path is only a label, and
+    prompts must be inline. project: the user's folder that agents with
+    `write: [project]` edit directly (their working directory). Starts a
+    supervisor if none is running."""
     path = Path(path)
     caps = caps or Caps()
-    config = load(path)
-    problems = validate(config, caps, base=path.parent)
+    text = path.read_text() if text is None else text
+    config = load(path, text)
+    problems = validate(config, caps, base=path.parent if path.is_file() else None)
+    project = Path(project).resolve() if project else None
+    writers = [i for i, g in grants(config).items() if PROJECT in g["write"]]
+    writers += [t.id for t in config.templates if any(
+        PROJECT in (config.policies or {}).get(p).write for p in t.policies or [] if (config.policies or {}).get(p))]
+    if project and not project.is_dir():
+        problems.append(f"--project {project}: no such folder")
+    elif project and project.is_relative_to(HOME):
+        problems.append(f"--project {project}: that's inside {HOME}")
+    if writers and not project:
+        problems.append(f"{', '.join(writers)} may write the project, but no --project was given")
     if problems:
         raise ValueError("\n".join(problems))
 
@@ -95,6 +114,9 @@ def launch(path, caps=None):
     frozen["start"] = starters(config)
     frozen["budget_tokens"] = total_budget(config)  # the whole swarm's
     frozen["max_agents"] = caps.max_agents  # spawned agents count too
+    frozen["project"] = str(project) if project else None
+    if project:  # what it looked like before, to tell what the swarm changed
+        (run / "project.json").write_text(json.dumps({"path": str(project), "before": manifest(project)}))
     for template, spec in zip(config.templates, frozen["templates"]):
         if template.prompt_file:  # created later, from what the file said now
             spec["prompt"], spec["prompt_file"] = (path.parent / template.prompt_file).read_text(), None
@@ -105,17 +127,22 @@ def launch(path, caps=None):
             spec["prompt"] = (path.parent / agent.prompt_file).read_text()
             spec["prompt_file"] = None
         spec["prompt"] = spec["prompt"].rstrip() + "\n\n" + where_things_are(
-            run, agent.id, ids, config.swarm.shared, can[agent.id], frozen["start"], menu)
+            run, agent.id, ids, config.swarm.shared, can[agent.id], frozen["start"], menu, project=project)
+        spec["cwd"] = str(project) if PROJECT in can[agent.id]["write"] else None
         (run / "agents" / agent.id).mkdir(parents=True)
-        spec["command"] = setup(run, agent.id, agent.command, can[agent.id]["write"])
+        spec["command"] = setup(run, agent.id, agent.command, can[agent.id]["write"], can[agent.id]["network"])
     (run / "swarm.json").write_text(json.dumps(frozen, indent=2))
+    (run / "swarm.yaml").write_text(text)  # exactly what was launched
 
     REQUESTS.mkdir(parents=True, exist_ok=True)
-    (REQUESTS / f"{run_id}.json").write_text(json.dumps({"id": run_id}))
+    request = REQUESTS / f".{run_id}.tmp"
+    request.write_text(json.dumps({"id": run_id}))
+    request.rename(REQUESTS / f"{run_id}.json")  # the supervisor never sees half a request
+    ensure_supervisor()
     return run_id
 
 
-def setup(run, me, command, write):
+def setup(run, me, command, write, network=False):
     """The command that starts an agent, after giving neural-code its settings and home.
 
     neural-code may write only inside its own folder; the settings let it write the
@@ -123,27 +150,46 @@ def setup(run, me, command, write):
     read them). They live outside the agent's folder, so it can't edit them. Its home
     is inside the run too: no skills, settings or sessions of yours leak in. (Keys come
     in through the environment - see agent_env - and are never written here.)"""
+    command = [shutil.which(command[0]) or command[0], *command[1:]]  # the installed program, found now
     if Path(command[0]).name != "neuralcode":
-        return list(command)
-    folders = [str(run / "shared" / name) for name in write]
+        return command
+    # Its own folder in the run (its outbox is there, even when it works in the project), and the
+    # shared folders it may write. The project needs no entry: it is the working directory then.
+    folders = [str(run / "agents" / me)] + [str(run / "shared" / name) for name in write if name != PROJECT]
     settings = run / "settings" / f"{me}.json"
     settings.parent.mkdir(exist_ok=True)
+    # Nobody is there to answer neural-code's "may I run this?" (the harness says no to every
+    # question), so it may run any command: its OS sandbox decides what a command can touch, and
+    # its own never-list (rm, git push/reset/clean, curl, ...) still holds.
     settings.write_text(json.dumps(
-        {"permissions": {"write_paths": folders}, "sandbox": {"write_paths": folders}}, indent=2))
+        {"permissions": {"write_paths": folders, "bash": {"*": "allow"}},
+         "sandbox": {"write_paths": folders, "network": bool(network)}},
+        indent=2))
     home = run / "homes" / me
     home.mkdir(parents=True, exist_ok=True)
     return [*command, "--settings", str(settings), "--home", str(home)]
 
 
-def where_things_are(run, me, team, shared, can, start, templates, parent=None):
+def where_things_are(run, me, team, shared, can, start, templates, parent=None, project=None):
     """The part of every prompt the harness writes: where things are, and who you may talk to.
 
     team: every agent that exists now. can: this agent's grants. templates: what may be
-    spawned, by id. parent: who created this agent, if it was spawned."""
+    spawned, by id. parent: who created this agent, if it was spawned. project: the user's folder."""
     others = [a for a in team if a != me]
-    lines = ["## Where things are (added by the harness)", "",
-             f"You are `{me}`. Your folder is {run / 'agents' / me}/ - your working directory. Keep your own work there.",
-             "", "Your teammates. You can read their folders, not write in them:"]
+    lines = ["## Where things are (added by the harness)", ""]
+    if project and PROJECT in can["write"]:
+        lines += [f"You are `{me}`. Your working directory is the user's project, {project}/ - you edit it",
+                  "directly: these are the user's real files, and your changes are the result. Work like a careful",
+                  "engineer in someone's repo: change what the task needs, keep the style, run the tests. Don't",
+                  "commit, push or create branches; the user reviews and commits.",
+                  f"Your scratch folder (notes, drafts, nothing the user needs) is {run / 'agents' / me}/."]
+    else:
+        lines += [f"You are `{me}`. Your folder is {run / 'agents' / me}/ - your working directory. Keep your own work there."]
+        if project:
+            lines += ["", f"The user's project is {project}/. You can read it, not change it."]
+    if can.get("network"):
+        lines += ["", "You have internet access (to download packages, read docs, call services)."]
+    lines += ["", "Your teammates. You can read their folders, not write in them:"]
     lines += [f"- `{o}`: {run / 'agents' / o}/" for o in others]
     if shared:
         lines += ["", "Shared folders - everyone can read them:"]
@@ -180,38 +226,116 @@ def where_things_are(run, me, team, shared, can, start, templates, parent=None):
     return "\n".join(lines)
 
 
+def manifest(folder, limit=20_000):
+    """{relative path: content hash} of the files in a folder: git's view (tracked + untracked, not
+    ignored) if it is a git repo, else every file outside hidden and cache folders."""
+    import hashlib
+
+    try:
+        listed = subprocess.run(["git", "-C", str(folder), "ls-files", "-co", "--exclude-standard", "-z"],
+                                capture_output=True, check=True, timeout=30).stdout.decode().split("\0")
+    except (subprocess.SubprocessError, OSError):
+        skip = {"node_modules", "__pycache__", ".venv", "venv"}
+        listed = [str(p.relative_to(folder)) for p in folder.rglob("*")
+                  if p.is_file() and not any(part.startswith(".") or part in skip for part in p.relative_to(folder).parts)]
+    out = {}
+    for rel in [r for r in listed if r][:limit]:
+        path = folder / rel
+        if path.is_file() and not path.is_symlink():
+            out[rel] = hashlib.sha1(path.read_bytes()).hexdigest() if path.stat().st_size < 5_000_000 \
+                else f"{path.stat().st_size}:{path.stat().st_mtime}"
+    return out
+
+
+def supervisor():
+    """The running supervisor's heartbeat ({"pid", "url"}), or None if there isn't one."""
+    try:
+        if time.time() - HEARTBEAT.stat().st_mtime < 5:
+            return json.loads(HEARTBEAT.read_text())
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def supervisor_url():
     """The web view's address if a supervisor is up, else None."""
-    if HEARTBEAT.exists() and time.time() - HEARTBEAT.stat().st_mtime < 5:
-        return HEARTBEAT.read_text().strip() or None
-    return None
+    return (supervisor() or {}).get("url")
+
+
+def ensure_supervisor(wait=10):
+    """Start a supervisor in the background unless one is running. True if one is up.
+
+    If we are inside a sandbox the supervisor would be too (and so would every agent),
+    so it is better started by a launch from your own terminal or an unsandboxed agent."""
+    if supervisor():
+        return True
+    try:  # no network means a sandbox, and the supervisor and every agent would inherit it
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+    except OSError:
+        return False
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as out:
+        subprocess.Popen([sys.executable, "-m", "neural_swarms.swarm", "up"], stdout=out, stderr=out,
+                         stdin=subprocess.DEVNULL, start_new_session=True)  # outlives us; ctrl-c here won't stop it
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if supervisor():
+            return True
+        time.sleep(0.2)
+    return False
 
 
 # ---------------------------------------------------------------- the supervisor
 
 def up(port=8642):
-    """Start the web view, then a harness for every launch request. Ctrl-C to quit (runs keep going)."""
-    import web
+    """Start the web view, then a harness for every launch request. Ctrl-C to quit (runs keep going).
+
+    One per user: a second one sees the lock and leaves."""
+    from . import web
 
     REQUESTS.mkdir(parents=True, exist_ok=True)
-    url = web.serve(port)
-    print(f"supervisor up · {url} · watching {REQUESTS.relative_to(ROOT)}/ · ctrl-c to quit", flush=True)
+    lock = open(LOCK, "w")  # noqa: SIM115 - held for as long as we run
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("a supervisor is already running", flush=True)
+        return
+    try:
+        url = web.serve(port)
+    except OSError as busy:  # the port is taken: runs still work, just no web view
+        url = None
+        print(f"no web view ({busy}); runs still start", flush=True)
+    print(f"supervisor up · {url or 'no web view'} · watching {REQUESTS}/ · ctrl-c to quit", flush=True)
+    for request in REQUESTS.glob("*.claimed"):  # claimed by a supervisor that died before starting it
+        if not (RUNS / request.stem / "harness.pid").exists():
+            request.rename(request.with_suffix(".json"))
     running = {}
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # `neural-swarm down`
+    try:
+        supervise(url, running)
+    finally:
+        HEARTBEAT.unlink(missing_ok=True)
+
+
+def supervise(url, running):
     while True:
-        HEARTBEAT.write_text(url)  # "I'm alive", and where to look
+        HEARTBEAT.write_text(json.dumps({"pid": os.getpid(), "url": url}))  # "I'm alive", and where to look
         for request in sorted(REQUESTS.glob("*.json")):
+            claimed = request.with_suffix(".claimed")
             try:
-                run_id = json.loads(request.read_text())["id"]
-                request.unlink()
-            except FileNotFoundError:
-                continue  # another supervisor took it
+                request.rename(claimed)  # atomic: one supervisor, one start
+                run_id = json.loads(claimed.read_text())["id"]
+            except (FileNotFoundError, ValueError, KeyError):
+                continue
             out = open(RUNS / run_id / "harness.log", "w")  # noqa: SIM115 - the harness keeps it
             running[run_id] = subprocess.Popen(
-                [sys.executable, __file__, "run", run_id],
+                [sys.executable, "-m", "neural_swarms.swarm", "run", run_id],
                 stdout=out, stderr=out, stdin=subprocess.DEVNULL,
                 start_new_session=True,  # its own process group: ctrl-c here doesn't kill it
             )
-            print(f"▶ started {run_id}    {url}/#/run/{run_id}", flush=True)
+            claimed.unlink()
+            print(f"▶ started {run_id}" + (f"    {url}/#/run/{run_id}" if url else ""), flush=True)
         for run_id, process in list(running.items()):
             if process.poll() is not None:
                 print(f"■ finished {run_id}", flush=True)
@@ -269,7 +393,8 @@ def agent_env(keys=False):
                 key, value = line.split("=", 1)
                 from_file[key.strip()] = value.strip()
     env = {**from_file, **{k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT")}}
-    ours = str(ROOT / ".venv")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"  # no __pycache__ litter in the user's project
+    ours = sys.prefix  # the environment the harness itself runs in
     env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if not p.startswith(ours))
     return env
 
@@ -285,9 +410,10 @@ class Agent:
     def __init__(self, spec, run, db, team):
         self.spec, self.id, self.db, self.team = spec, spec["id"], db, team
         self.status = run / "status.json"  # who is busy: the PostOffice writes it, mailbox.py reads it
-        self.cwd = run / "agents" / self.id
-        self.cwd.mkdir(parents=True, exist_ok=True)
-        self.outbox = self.cwd / ".outbox"  # send_message writes here; only the harness reads it
+        self.folder = run / "agents" / self.id  # its own, in the run
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.cwd = Path(spec["cwd"]) if spec.get("cwd") else self.folder  # the user's project, if it edits it
+        self.outbox = self.folder / ".outbox"  # send_message writes here; only the harness reads it
         (run / "logs").mkdir(exist_ok=True)
         self.stderr = open(run / "logs" / f"{self.id}.stderr", "w")  # noqa: SIM115 - the agent's own complaints
         self.pending = {}  # request id -> future
@@ -327,7 +453,7 @@ class Agent:
         self.reader = asyncio.create_task(self.read())
         await self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         mailbox = {"name": "swarm", "command": sys.executable, "env": [], "args": [
-            str(ROOT / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
+            str(HERE / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
             "--status", str(self.status)] + (["--templates", ",".join(self.templates)] if self.templates else [])}
         session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": [mailbox]})
         self.session = session["sessionId"]
@@ -444,6 +570,7 @@ class PostOffice:
         self.policies = swarm.get("policies") or {}
         self.templates = {t["id"]: t for t in swarm.get("templates") or []}
         self.shared = (swarm.get("swarm") or {}).get("shared") or []
+        self.project = swarm.get("project")
         self.max_agents = swarm.get("max_agents") or 8
         team = [spec["id"] for spec in swarm["agents"]]
         self.agents = {spec["id"]: Agent(spec, run, db, team) for spec in swarm["agents"]}
@@ -468,18 +595,19 @@ class PostOffice:
         agent.depth = spawn["depth"] if spawn and not agent.parent else agent.depth
 
     def raw(self, policy_names):
-        """config.rights() on the frozen policies: send rules (ids or "*"), write, spawn."""
-        send, write, spawn = set(), set(), None
+        """config.rights() on the frozen policies: send rules (ids or "*"), write, spawn, network."""
+        send, write, spawn, network = set(), set(), None, False
         for name in policy_names or []:
             policy = self.policies.get(name) or {}
             send |= set(policy.get("send") or [])
             write |= set(policy.get("write") or [])
+            network = network or bool(policy.get("network"))
             if policy.get("spawn"):
                 s = policy["spawn"]
                 spawn = spawn or {"templates": set(), "max": 0, "depth": 0}
                 spawn["templates"] |= set(s["templates"])
                 spawn["max"], spawn["depth"] = max(spawn["max"], s["max"]), max(spawn["depth"], s["depth"])
-        return send, write, spawn
+        return send, write, spawn, network
 
     # ---- spawning
 
@@ -510,10 +638,11 @@ class PostOffice:
                                  "text": f"spawn_agent({envelope.get('spawn')}, {name}) was refused: {why}", "wake": True})
             return
         # Its rights: what its template's policies say, cut down to what its creator has.
-        send, write, sub = self.raw(template.get("policies"))
+        send, write, sub, network = self.raw(template.get("policies"))
         mine = self.grants[parent.id]
         can = {"send": [i for i in self.agents if ("*" in send or i in send) and (i in mine["send"] or i == parent.id)],
-               "write": [f for f in self.shared if f in write and f in mine["write"]], "spawn": None}
+               "write": [f for f in [*self.shared, PROJECT] if f in write and f in mine["write"]], "spawn": None,
+               "network": network and mine.get("network", False)}
         if parent.id not in can["send"]:
             can["send"].append(parent.id)  # it can always talk to whoever created it
         depth = min(sub["depth"], parent.depth - 1) if sub else 0
@@ -522,9 +651,11 @@ class PostOffice:
                             "max": min(sub["max"], grant["max"]), "depth": depth}
         team = [*self.agents, name]
         spec = {**template, "id": name, "parent": parent.id, "template": template["id"],
-                "command": setup(self.folder, name, template["command"], can["write"]),
+                "command": setup(self.folder, name, template["command"], can["write"], can["network"]),
                 "prompt": template["prompt"].rstrip() + "\n\n" + where_things_are(
-                    self.folder, name, team, self.shared, can, self.start, self.templates, parent=parent.id)}
+                    self.folder, name, team, self.shared, can, self.start, self.templates, parent=parent.id,
+                    project=self.project),
+                "cwd": self.project if PROJECT in can["write"] else None}
         parent.budget -= cost  # its budget comes out of its creator's
         parent.spawned += 1
         parent.children.append(name)
@@ -911,6 +1042,13 @@ async def run_swarm(run_id):
         if getattr(agent, "proc", None) and agent.proc.returncode is None:
             agent.proc.kill()
     spent = sum(a.cost for a in office.agents.values())
+    if (run / "project.json").exists():  # what the swarm changed in the user's folder
+        before = json.loads((run / "project.json").read_text())
+        after = manifest(Path(before["path"]))
+        old = before["before"]
+        log(db, None, "project_changes", path=before["path"],
+            added=sorted(set(after) - set(old)), deleted=sorted(set(old) - set(after)),
+            modified=sorted(f for f in set(old) & set(after) if old[f] != after[f]))
     outcome = "stopped" if stopped else "out of budget" if office.halted else "quiescent"
     log(db, None, "run_done", stopped=stopped, outcome=outcome,
         tokens=sum(a.tokens for a in office.agents.values()), cost=round(spent, 6))
@@ -936,7 +1074,7 @@ def watch(run_id, agent=None):
     if not (RUNS / run_id).exists():
         sys.exit(f"no run named {run_id}")
     if not path.exists():
-        print("waiting for the supervisor to start it (is `uv run swarm.py up` running?)")
+        print("waiting for the supervisor to start it (is one running? `neural-swarm up`)")
     while not path.exists():
         time.sleep(0.5)
 
@@ -1007,6 +1145,10 @@ def describe(type_, data):
         return f"\033[1mdone ({data['stop']}) · {data.get('turns', 1)} turns · {data['tokens'] or 0:,} tokens\033[0m"
     if type_ == "agent_error":
         return f"\033[31merror: {data['error']}\033[0m"
+    if type_ == "project_changes":
+        n = len(data["added"]) + len(data["modified"]) + len(data["deleted"])
+        return f"\033[1m{n} files changed in {data['path']}\033[0m" + "".join(
+            f"\n  {m} {f}" for m, key in (("+", "added"), ("~", "modified"), ("-", "deleted")) for f in data[key])
     if type_ == "run_done":
         spent = f" · {data.get('tokens', 0):,} tokens · ${data['cost']:.3f}" if data.get("cost") else ""
         outcome = data.get("outcome") or ("stopped" if data["stopped"] else "quiescent")
@@ -1032,6 +1174,121 @@ def ls():
         print(f"{run.name:40} {status(run.name)}")
 
 
+def summary(run_id):
+    """What happened in a run, for a person or an agent: state, outcome, each agent, cost, last words."""
+    run = RUNS / run_id
+    out = {"id": run_id, "state": "waiting", "url": f"{supervisor_url()}/#/run/{run_id}" if supervisor_url() else None}
+    path = run / "events.db"
+    if not path.exists():
+        return out
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    agents, last_words, errors = {}, {}, []
+    out["state"] = "running"
+    for who, type_, data in db.execute("select agent, type, data from events order by id"):
+        data = json.loads(data)
+        if type_ == "agent_start":
+            agents.setdefault(who, {"id": who, "state": "working"})
+        elif type_ == "turn_start":
+            last_words[who] = []
+        elif type_ == "text" and who:
+            last_words.setdefault(who, []).append(data["text"])
+        elif type_ == "agent_done":
+            agents.setdefault(who, {"id": who}).update(state="done", stop=data["stop"], tokens=data.get("tokens"),
+                                                       cost=data.get("cost"))
+        elif type_ == "agent_error":
+            agents.setdefault(who, {"id": who}).update(state="failed", error=data["error"])
+            errors.append(who)
+        elif type_ == "project_changes":
+            out["project"] = data
+        elif type_ == "run_done":
+            out.update(state="finished", outcome=data.get("outcome") or ("stopped" if data["stopped"] else "quiescent"),
+                       tokens=data.get("tokens"), cost=data.get("cost"))
+    if out["state"] == "finished" and errors and out["outcome"] == "quiescent":
+        out["outcome"] = "finished with errors"
+    for agent in agents.values():
+        words = "\n".join(last_words.get(agent["id"], [])).strip()
+        agent["last_words"] = words[-1500:]
+    out["agents"] = list(agents.values())
+    return out
+
+
+def wait(run_id, timeout=240):
+    """Block until the run finishes or timeout seconds pass (0: just look). Returns (exit code, summary).
+
+    0 finished cleanly · 1 finished badly (stopped, out of budget, an agent failed) · 2 no such run ·
+    124 still running: call again."""
+    if not (RUNS / run_id).is_dir() or "/" in run_id:
+        return 2, {"id": run_id, "state": "unknown", "error": f"no run named {run_id}"}
+    deadline = time.time() + timeout
+    while True:
+        info = summary(run_id)
+        if info["state"] == "finished":
+            return (0 if info["outcome"] == "quiescent" else 1), info
+        if time.time() >= deadline:
+            return 124, info
+        time.sleep(1)
+
+
+def show(info):
+    """A summary, for people."""
+    lines = [f"{info['id']}: {info['state']}" + (f" ({info['outcome']})" if info.get("outcome") else "")]
+    if info.get("cost") is not None:
+        lines[0] += f" · {info.get('tokens') or 0:,} tokens · ${info['cost']:.3f}"
+    for agent in info.get("agents", []):
+        how = agent.get("stop") or agent.get("error") or agent["state"]
+        lines.append(f"  {agent['id']}: {how}")
+        if info["state"] == "finished" and agent.get("last_words"):
+            lines += ["    │ " + line for line in agent["last_words"].splitlines()[-12:]]
+    changes = info.get("project")
+    if changes:
+        changed = [("+", f) for f in changes["added"]] + [("~", f) for f in changes["modified"]] + \
+                  [("-", f) for f in changes["deleted"]]
+        lines.append(f"  changed in {changes['path']}:" if changed else f"  nothing changed in {changes['path']}")
+        lines += [f"    {mark} {f}" for mark, f in changed]
+    if info.get("url"):
+        lines.append(f"  {info['url']}")
+    return "\n".join(lines)
+
+
+def init():
+    """Install the neural-swarm-god skill for Claude Code and neural-code, and check what a swarm needs."""
+    skill = HERE / "skill" / "neural-swarm-god"
+    for skills in (Path.home() / ".claude" / "skills", Path.home() / ".agents" / "skills"):
+        target = skills / "neural-swarm-god"
+        if target.is_symlink() and target.resolve() == skill.resolve():
+            print(f"✓ skill: {target}")
+            continue
+        if target.exists() and not target.is_symlink():
+            if "name: neural-swarm-god" not in (target / "SKILL.md").read_text(errors="replace"):
+                print(f"✗ {target} exists and isn't ours: left alone")
+                continue
+            shutil.rmtree(target)  # an older copy of ours
+        elif target.is_symlink():
+            target.unlink()  # a link to another copy of ours
+        skills.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(skill)  # a link, not a copy: it stays the installed version's skill
+        print(f"✓ skill installed: {target} -> {skill}")
+    print(f"✓ neuralcode: {shutil.which('neuralcode')}" if shutil.which("neuralcode")
+          else "✗ neuralcode isn't installed: https://github.com/avbiswas/neural-code")
+    env = Path(os.environ.get("NEURALCODE_HOME", Path.home() / ".agents")).expanduser() / "env"
+    print("✓ API keys: found" if env.is_file() and env.stat().st_size or os.environ.get("OPENROUTER_API_KEY")
+          else f"✗ no API keys: put OPENROUTER_API_KEY=... in {env}")
+    print(f"✓ runs will live in {HOME}")
+    print("Now open Claude Code (or neural-code) in a project and ask it to use a swarm.")
+
+
+def down():
+    beat = supervisor()
+    if not beat:
+        print("no supervisor is running")
+        return
+    try:
+        os.kill(beat["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        HEARTBEAT.unlink(missing_ok=True)
+    print("supervisor stopped (running swarms keep going)")
+
+
 def stop(run_id):
     pid = RUNS / run_id / "harness.pid"
     if not pid.exists():
@@ -1043,38 +1300,61 @@ def stop(run_id):
 # ---------------------------------------------------------------- the CLI
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(prog="neural-swarm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("up").add_argument("--port", type=int, default=8642)
+    commands.add_parser("init")
+    commands.add_parser("validate", add_help=False)  # its own parser: see validate.py
     p = commands.add_parser("launch")
-    p.add_argument("file")
+    p.add_argument("file", help="a swarm file, or - to read it from stdin")
+    p.add_argument("--project", help="your folder: agents with `write: [project]` edit it directly")
     p.add_argument("--max-agents", type=int, default=Caps().max_agents)
     p.add_argument("--max-tokens", type=int, default=Caps().max_total_tokens)
+    p = commands.add_parser("wait")
+    p.add_argument("id")
+    p.add_argument("--timeout", type=int, default=240, help="seconds; 0 just looks (exit 124: still running)")
+    p.add_argument("--json", action="store_true")
     p = commands.add_parser("watch")
     p.add_argument("id")
     p.add_argument("--agent", help="only this agent")
     commands.add_parser("ls")
     commands.add_parser("stop").add_argument("id")
+    commands.add_parser("up").add_argument("--port", type=int, default=8642)
+    commands.add_parser("down")
     commands.add_parser("run").add_argument("id")  # what the supervisor starts
+    if sys.argv[1:2] == ["validate"]:
+        from .validate import main as check
+        return check(sys.argv[2:])
     args = parser.parse_args()
 
-    if args.command == "up":
+    if args.command == "init":
+        init()
+    elif args.command == "up":
         try:
             up(args.port)
         except KeyboardInterrupt:
             print("\nsupervisor down (running swarms keep going)")
+    elif args.command == "down":
+        down()
     elif args.command == "launch":
+        text = sys.stdin.read() if args.file == "-" else None
         try:
-            run_id = launch(args.file, Caps(max_agents=args.max_agents, max_total_tokens=args.max_tokens))
+            run_id = launch(args.file, Caps(max_agents=args.max_agents, max_total_tokens=args.max_tokens), text,
+                            args.project)
         except (ValidationError, ValueError) as broken:
             sys.exit(f"not launched:\n{broken}")
+        except PermissionError as walled:
+            sys.exit(f"not launched: can't write {walled.filename} (sandboxed?). Run the same command in a terminal.")
         print(run_id)
         url = supervisor_url()
         if url:
             print(f"follow it: {url}/#/run/{run_id}", file=sys.stderr)
-        else:
-            print("note: no supervisor is running. Start one with `uv run swarm.py up`.", file=sys.stderr)
-        print(f"or in the terminal: uv run swarm.py watch {run_id}", file=sys.stderr)
+        elif not supervisor():
+            print("note: no supervisor came up (sandboxed?). Run `neural-swarm up` in a terminal.", file=sys.stderr)
+        print(f"wait for it: neural-swarm wait {run_id}", file=sys.stderr)
+    elif args.command == "wait":
+        code, info = wait(args.id, args.timeout)
+        print(json.dumps(info, indent=2) if args.json else show(info))
+        sys.exit(code)
     elif args.command == "watch":
         try:
             watch(args.id, args.agent)

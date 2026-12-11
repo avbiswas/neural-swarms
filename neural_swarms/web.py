@@ -1,6 +1,6 @@
 """The browser view: follow any swarm by its ID, and look at its files as they're written.
 
-Started by `swarm.py up`, next to the supervisor. Plain standard library: an
+Started by `neural-swarm up`, next to the supervisor. Plain standard library: an
 HTTP server, and Server-Sent Events for the live stream.
 
   /                                the page (web/index.html, app.js, style.css); #/run/<id> follows a run
@@ -20,9 +20,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-ROOT = Path(__file__).resolve().parent
-RUNS = ROOT / "runs"
-PAGE = ROOT / "web" / "index.html"
+from .home import RUNS
+
+PAGE = Path(__file__).resolve().parent / "web" / "index.html"
+PRIVATE = ("homes", "settings")  # agents' own homes (sessions, keys in memory) and sandbox settings
 ASSETS = {"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
 MAX_FILE = 512 * 1024  # bigger files are cut; this is a viewer, not a download server
 
@@ -53,7 +54,7 @@ def files(run_id):
     out = []
     for path in sorted(run.rglob("*")):
         rel = path.relative_to(run)
-        if path.is_file() and not rel.name.startswith("events.db"):
+        if path.is_file() and not rel.name.startswith("events.db") and rel.parts[0] not in PRIVATE:
             stat = path.stat()
             out.append({"path": str(rel), "size": stat.st_size, "mtime": stat.st_mtime})
     return out
@@ -63,7 +64,9 @@ def inside(run_id, rel):
     """The file, if it is really inside this run's folder. No ../ tricks."""
     run = (RUNS / run_id).resolve()
     path = (run / rel).resolve()
-    return path if path.is_relative_to(run) and path.is_file() else None
+    if not path.is_relative_to(run) or path.relative_to(run).parts[:1] in [(p,) for p in PRIVATE]:
+        return None
+    return path if path.is_file() else None
 
 
 class Handler(BaseHTTPRequestHandler):

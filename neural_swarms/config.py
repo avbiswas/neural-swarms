@@ -1,6 +1,6 @@
 """What a swarm is, written down.
 
-The neural-swarm-god agent writes control/swarm.yaml in this shape; the harness will read
+The neural-swarm-god agent writes swarm files in this shape; the harness will read
 it. Three parts:
 
   agents    who is in the swarm: how to start each one, its model, its budget,
@@ -26,6 +26,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Name = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*$")]  # also a folder name
+PROJECT = "project"  # the user's own folder, when launched with --project: a policy may grant `write: [project]`
 
 
 class Strict(BaseModel):
@@ -66,10 +67,11 @@ class Policy(Strict):
     send: list[str] = []  # agent ids it may start a conversation with, or "*" for everyone
     write: list[Name] = []  # shared folders it may write
     spawn: Spawn | None = None  # may create agents from templates (spawn_agent)
+    network: bool = False  # may reach the internet (writes stay fenced either way)
 
 
 class SwarmConfig(Strict):
-    name: str
+    name: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")]  # becomes part of the run's folder name
     goal: str  # the problem, in the user's words
     agents: list[AgentConfig] = Field(min_length=1)
     swarm: SwarmSettings = SwarmSettings()
@@ -92,20 +94,22 @@ class Caps(BaseModel):
 
 def rights(config, policy_names):
     """What a list of policies grants, before expanding names:
-    {"send": set of ids or "*", "write": set of folders, "spawn": {"templates", "max", "depth"} or None}."""
-    send, write, spawn = set(), set(), None
+    {"send": set of ids or "*", "write": set of folders, "spawn": {"templates", "max", "depth"} or None,
+     "network": bool}."""
+    send, write, spawn, network = set(), set(), None, False
     for name in policy_names or []:
         policy = (config.policies or {}).get(name)
         if not policy:
             continue  # validate() reports it
         send |= set(policy.send)
         write |= set(policy.write)
+        network = network or policy.network
         if policy.spawn:
             spawn = spawn or {"templates": set(), "max": 0, "depth": 0}
             spawn["templates"] |= set(policy.spawn.templates)
             spawn["max"] = max(spawn["max"], policy.spawn.max)
             spawn["depth"] = max(spawn["depth"], policy.spawn.depth)
-    return {"send": send, "write": write, "spawn": spawn}
+    return {"send": send, "write": write, "spawn": spawn, "network": network}
 
 
 def expand(config, policy_names, me, ids):
@@ -113,7 +117,8 @@ def expand(config, policy_names, me, ids):
     r = rights(config, policy_names)
     spawn = r["spawn"] and {**r["spawn"], "templates": sorted(r["spawn"]["templates"])}
     return {"send": [i for i in ids if i != me and ("*" in r["send"] or i in r["send"])],
-            "write": [f for f in config.swarm.shared if f in r["write"]], "spawn": spawn}
+            "write": [f for f in [*config.swarm.shared, PROJECT] if f in r["write"]], "spawn": spawn,
+            "network": r["network"]}
 
 
 def grants(config):
@@ -124,7 +129,8 @@ def grants(config):
     skipped here; validate() reports them."""
     ids = [a.id for a in config.agents]
     if config.policies is None:  # no policies: everyone, everywhere, and nobody spawns
-        return {i: {"send": [o for o in ids if o != i], "write": list(config.swarm.shared), "spawn": None} for i in ids}
+        return {i: {"send": [o for o in ids if o != i], "write": list(config.swarm.shared), "spawn": None,
+                    "network": False} for i in ids}
     return {a.id: expand(config, a.policies, a.id, ids) for a in config.agents}
 
 
@@ -137,6 +143,6 @@ def starters(config):
     return config.swarm.start or [a.id for a in config.agents]
 
 
-def load(path):
-    """Read a swarm file. Raises pydantic.ValidationError if the shape is wrong."""
-    return SwarmConfig.model_validate(yaml.safe_load(Path(path).read_text()) or {})
+def load(path, text=None):
+    """Read a swarm file (or its text, e.g. from stdin). Raises pydantic.ValidationError if the shape is wrong."""
+    return SwarmConfig.model_validate(yaml.safe_load(Path(path).read_text() if text is None else text) or {})

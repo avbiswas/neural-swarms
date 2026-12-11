@@ -8,3 +8,13 @@ dependencies = [
     "pydantic>=2.14.4",
     "pyyaml>=6.0.4",
 ]
+
+[project.scripts]
+neural-swarm = "neural_swarms.swarm:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["neural_swarms"]

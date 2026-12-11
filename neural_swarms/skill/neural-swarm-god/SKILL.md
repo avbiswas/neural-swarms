@@ -1,6 +1,6 @@
 ---
 name: neural-swarm-god
-description: Design and launch a swarm of AI agents for a problem the user describes. Use when the user wants a team or swarm of agents to work on something, or asks to set up, change, check, launch or start a swarm (control/swarm.yaml).
+description: Design and launch a swarm of AI agents (neural-swarm) for a problem the user describes, including changes to the repo you are in. Use when the user wants a team or swarm of agents, or neural-code agents, to work on something, or asks to set up, change, check, launch or start a swarm.
 ---
 
 # neural-swarm-god: design and launch a swarm
@@ -13,31 +13,54 @@ launch it; the harness runs it.
 
 1. **Understand the problem.** If the goal is vague, ask the user at most 2-3
    short questions (what "done" looks like, how big, any must-haves). If it's
-   clear, skip ahead.
-   **Models:** the user tells you which model ids to use. Copy them exactly,
-   character for character. Never invent, guess or "correct" an id. If the user
-   named no model, ask which one to use.
+   clear, skip ahead. If the user wants something changed in the repo you're
+   in, it's a **project swarm** (see "Where agents work"): look at the repo
+   first - README, layout, how its tests run - so the prompts name the right
+   files and the exact test command.
+   **Models:** the user tells you which models to use. Copy what they said
+   exactly (a short name like `deepseek-v4.1-flash` is fine: the validator
+   expands it to the one OpenRouter id it matches). Never invent or "correct"
+   an id. Ask only if validate can't place it, or the user named no model.
+   **Agents** are neural-code unless the user says otherwise:
+   `command: [neuralcode, --acp]`.
 2. **Design the agents.** At least 2. Give each a distinct role, so no two
    agents do the same job. Prefer few, well-defined agents over many vague ones.
-3. **Write `control/swarm.yaml`** in the shape below. Long prompts go in
-   `control/prompts/<id>.md` and are referenced with `prompt_file`.
-4. **Validate** from the repo root, and fix what it reports until it prints OK:
+3. **Write the swarm file** in the shape below, with every prompt inline
+   (`prompt: |`). Don't put it in the user's project: keep it in this
+   conversation and pass it on stdin. (If the user asked for a file somewhere,
+   write it there and pass its path instead of `-`; then `prompt_file` works too.)
+4. **Validate** it, and fix what it reports until it prints OK:
    ```
-   uv run validate.py control/swarm.yaml
+   neural-swarm validate - <<'EOF'
+   ...the yaml...
+   EOF
    ```
 5. **Show the user** a short table (id, role in a few words, starts at t=0?,
    may message, budget), the swarm's total budget, and the shape you picked
-   (lead and workers / pipeline / peers). Ask if they want changes.
-6. **Launch it** once the user says go (or right away if they already asked you
-   to launch):
+   (lead and workers / pipeline / peers).
+6. **Launch it.** If the user asked you to get something done ("add X", "fix
+   Y", "write Z"), that is the go: launch right after the table, in the same
+   reply. If they only asked you to design or plan a swarm, ask if they want
+   changes and launch when they say go.
    ```
-   uv run swarm.py launch control/swarm.yaml
+   neural-swarm launch - <<'EOF'
+   ...the same yaml...
+   EOF
    ```
-   It prints the swarm's ID and a link to follow it in the browser. Give the
-   user both (and `uv run swarm.py watch <id>` for the terminal). If it says no
-   supervisor is running, tell the
-   user to start one in another terminal with `uv run swarm.py up`; the swarm
-   starts as soon as it is up. Don't try to start the supervisor yourself.
+   When the swarm changes the user's project, add `--project .` (run it from
+   the project's root).
+   It prints the swarm's ID and a link to follow it in the browser; give the
+   user both. It starts the supervisor if none is running. If it says no
+   supervisor came up (you are probably sandboxed), ask the user to run
+   `neural-swarm up` in a terminal; the swarm starts as soon as it is up.
+   If you can't run `neural-swarm` at all (denied, not installed), say so and
+   stop. Never do the swarm's work yourself instead: the user asked for a swarm.
+7. **Wait for it and report.** Run `neural-swarm wait <id> --timeout 240`. Exit code
+   124 means it is still running: run it again (tell the user it's still going
+   if it takes a while). When it finishes, tell the user how it ended, what it
+   cost, and what the agents said in the end, and where their work is. For a
+   project swarm, list the files it changed (`wait` prints them).
+   `neural-swarm stop <id>` stops it early if the user asks.
 
 ## The file
 
@@ -66,14 +89,32 @@ agents:
 
 ## Where agents work
 
-Agents don't work in this repo. Each one gets its own empty folder inside the
-run, which it can write and every teammate can read. There is no git, no branch
-and no project to "integrate into", so don't say so in prompts.
-- When agents build **one thing together** (a library and its tests, a story,
-  a report), put it in a shared folder (`swarm.shared: [lib]`) and say in each
-  prompt which files it owns there ("write `lib/durations.py`"). With policies,
-  give `write` on that folder to the agents that produce it.
-- Drafts, notes and scratch work stay in an agent's own folder.
+Each agent gets its own empty folder inside the run, which it can write and
+every teammate can read. Two kinds of swarm:
+
+**Changing the user's project** (they ask a swarm to fix, add or refactor
+something in the folder you're in): launch with `--project .` from the
+project's root. The project is a workspace called `project`. Agents whose
+policies say `write: [project]` work *in* it, editing the user's real files
+directly - their changes are the result, like your own edits would be. Everyone
+else can read it but not change it.
+- Give `write: [project]` to as few agents as the work needs: usually one
+  implementer. If several write, give each its own files or directories in their
+  prompts so they never edit the same file.
+- A reviewer or tester reads the project and messages the writer; it doesn't
+  edit. Have it run the tests and quote failures.
+- Tell writers to run the tests, and not to commit, push or make branches: the
+  user reviews and commits.
+- After the run, `wait` lists every file the swarm added, changed or deleted.
+  Report that list to the user.
+
+**Making something new** (a story, a report, a library from scratch): there is
+no project. When agents build **one thing together**, put it in a shared folder
+(`swarm.shared: [lib]`) and say in each prompt which files it owns there
+("write `lib/durations.py`"). With policies, give `write` on that folder to the
+agents that produce it.
+
+Drafts, notes and scratch work stay in an agent's own folder, in both kinds.
 
 ## Who starts, and who talks to whom
 
@@ -86,6 +127,9 @@ once. Use it when one agent should hand out the work: start only that one.
 - `send`: who it may *start* a conversation with (agent ids, or `"*"` for everyone).
 - `write`: which shared folders it may write. Everyone can read every shared
   folder and every teammate's folder; an agent always writes its own folder.
+- `network: true`: it may reach the internet (install packages, read docs,
+  call a service). Off by default; give it only to agents whose task needs it.
+  Its writes stay fenced either way.
 - Anyone may answer a message sent to it, once per message, even with
   `send: []`. So a worker that only answers its lead needs no send rights.
 - No `policies:` at all means everyone may message everyone and write every

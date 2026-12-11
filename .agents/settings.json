@@ -1,10 +1,15 @@
 {
-  "sandbox": {"write_paths": ["~/.cache/uv"]},
+  "sandbox": {"write_paths": ["~/.cache/uv", "~/.neural-swarms/runs", "~/.neural-swarms/requests"]},
   "permissions": {
     "bash": {
-      "uv run validate.py*": "allow",
-      "uv run swarm.py launch*": "allow",
-      "uv run swarm.py ls*": "allow"
+      "neural-swarm validate*": "allow",
+      "neural-swarm launch*": "allow",
+      "neural-swarm wait*": "allow",
+      "neural-swarm ls*": "allow",
+      "uv run neural-swarm validate*": "allow",
+      "uv run neural-swarm launch*": "allow",
+      "uv run neural-swarm wait*": "allow",
+      "uv run neural-swarm ls*": "allow"
     }
   }
 }

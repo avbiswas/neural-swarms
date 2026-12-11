@@ -1,6 +1,6 @@
-"""Check a swarm file before anything runs.
+"""Check a swarm file before launching it.
 
-  uv run validate.py control/swarm.yaml [--max-agents 8] [--max-tokens 2000000]
+  neural-swarm validate swarm.yaml [--max-agents 8] [--max-tokens 2000000]
 
 Prints OK, or one problem per line, so whoever wrote the file - you or the
 neural-swarm-god agent - can fix it and run this again.
@@ -14,16 +14,19 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from config import Caps, SwarmConfig, grants, load, rights, starters, total_budget
+from .config import PROJECT, Caps, SwarmConfig, grants, load, rights, starters, total_budget
+from .home import COMMANDS
 
 
-def validate(config: SwarmConfig, caps: Caps, base: Path = Path(".")) -> list[str]:
+def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> list[str]:
     """What the schema alone can't see. An empty list means OK."""
     problems = []
 
     for agent_id, n in Counter(a.id for a in [*config.agents, *config.templates]).items():
         if n > 1:
             problems.append(f"id '{agent_id}' is used {n} times (agents and templates share names)")
+    if PROJECT in config.swarm.shared:
+        problems.append(f"swarm.shared: '{PROJECT}' is the user's own folder (launch with --project), not a shared folder")
     for name, n in Counter(config.swarm.shared).items():
         if n > 1:
             problems.append(f"shared folder '{name}' is listed {n} times")
@@ -41,14 +44,46 @@ def validate(config: SwarmConfig, caps: Caps, base: Path = Path(".")) -> list[st
                             f"({config.swarm.budget_tokens:,})")
 
     for agent in [*config.agents, *config.templates]:
-        if not shutil.which(agent.command[0]):
+        if Path(agent.command[0]).name not in COMMANDS:
+            problems.append(f"{agent.id}: command '{agent.command[0]}' isn't allowed (allowed: {', '.join(COMMANDS)})")
+        elif not shutil.which(agent.command[0]):
             problems.append(f"{agent.id}: command '{agent.command[0]}' is not installed")
-        if agent.prompt_file and not (base / agent.prompt_file).is_file():
+        if agent.prompt_file and base is None:
+            problems.append(f"{agent.id}: prompt_file needs a swarm file on disk; put the prompt inline")
+        elif agent.prompt_file and not (base / agent.prompt_file).is_file():
             problems.append(f"{agent.id}: prompt_file {agent.prompt_file} does not exist")
 
+    problems += check_models(config)
     problems += check_links(config)
     return problems
 
+
+def check_models(config: SwarmConfig) -> list[str]:
+    """Every neural-code agent's model exists on OpenRouter. A short name that matches exactly one
+    id ("deepseek-v4.1-flash") becomes that id ("deepseek/deepseek-v4.1-flash") - in config, so
+    launch uses it. Skipped when the list can't be had (no network)."""
+    import json
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("https://openrouter.ai/api/v1/models", timeout=5) as answer:
+            known = {m["id"] for m in json.load(answer)["data"]}
+    except Exception:  # noqa: BLE001 - offline or sandboxed: can't check, so don't
+        return []
+    problems = []
+    for agent in [*config.agents, *config.templates]:
+        if Path(agent.command[0]).name != "neuralcode" or agent.model in known:  # neural-code uses OpenRouter ids
+            continue
+        same = sorted(k for k in known if k.split("/", 1)[-1] == agent.model)
+        if len(same) == 1:
+            RESOLVED[agent.model] = agent.model = same[0]
+            continue
+        near = same or sorted(k for k in known if agent.model.lower() in k.lower())[:5]
+        problems.append(f"{agent.id}: no model called '{agent.model}'"
+                        + (f" - did you mean {' or '.join(near)}?" if near else ""))
+    return problems
+
+RESOLVED = {}  # short model name -> the full id it was taken to mean
 
 def check_links(config: SwarmConfig) -> list[str]:
     """start and policies: every name exists, and every agent can be reached."""
@@ -88,7 +123,7 @@ def check_links(config: SwarmConfig) -> list[str]:
                 if template not in {t.id for t in config.templates}:
                     problems.append(f"policy '{name}': spawn names no template called '{template}'")
             for folder in policy.write:
-                if folder not in config.swarm.shared:
+                if folder not in config.swarm.shared and folder != PROJECT:
                     problems.append(f"policy '{name}': write names '{folder}', which is not in swarm.shared")
 
     problems += check_spawning(config)
@@ -135,6 +170,8 @@ def check_spawning(config: SwarmConfig) -> list[str]:
             if theirs["write"] - mine["write"]:
                 problems.append(f"{where} '{name}' may write {', '.join(sorted(theirs['write'] - mine['write']))} "
                                 f"and {parent.id} may not")
+            if theirs["network"] and not mine["network"]:
+                problems.append(f"{where} '{name}' has network access and {parent.id} doesn't")
             if theirs["spawn"]:
                 if theirs["spawn"]["templates"] - mine["spawn"]["templates"]:
                     problems.append(f"{where} '{name}' may create agents {parent.id} can't")
@@ -147,15 +184,16 @@ def check_spawning(config: SwarmConfig) -> list[str]:
     return problems
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("file")
+def main(args=None):
+    parser = argparse.ArgumentParser(prog="neural-swarm validate")
+    parser.add_argument("file", help="a swarm file, or - to read it from stdin")
     parser.add_argument("--max-agents", type=int, default=Caps().max_agents)
     parser.add_argument("--max-tokens", type=int, default=Caps().max_total_tokens)
-    args = parser.parse_args()
+    args = parser.parse_args(args)
+    text = sys.stdin.read() if args.file == "-" else None
 
     try:
-        config = load(args.file)
+        config = load(args.file, text)
     except ValidationError as broken:
         # Same one-line-per-problem shape as ours, e.g. "agents.1.budget_tokens: ..."
         problems = [
@@ -163,13 +201,15 @@ def main():
         ]
     else:
         caps = Caps(max_agents=args.max_agents, max_total_tokens=args.max_tokens)
-        problems = validate(config, caps, base=Path(args.file).parent)
+        problems = validate(config, caps, base=None if text is not None else Path(args.file).parent)
 
     if problems:
         print("\n".join(problems))
         sys.exit(1)
     own = sum(a.budget_tokens for a in config.agents)
     pool = f" (their own budgets add up to {own:,})" if own != total_budget(config) else ""
+    for short, full in RESOLVED.items():
+        print(f"model {short} = {full}")
     print(f"OK: {len(config.agents)} agents, {total_budget(config):,} tokens in total{pool}")
 
 
