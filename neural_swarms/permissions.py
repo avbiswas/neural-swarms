@@ -46,16 +46,21 @@ NETWORK_PATTERNS = [
 NETWORK = re.compile("|".join(f"(?:{p})" for p in NETWORK_PATTERNS), re.I)
 
 
-def decide(params, cwd, roots, network):
+def decide(params, cwd, roots, network, world=None):
     """May the agent do this? -> (allowed, why).
 
     params: the request's params (or just its toolCall). cwd: the session's working folder.
-    roots: the folders the agent may write. network: whether its grant has network."""
+    roots: the folders the agent may write. network: whether its grant has network.
+    world: the swarm's environment, if it has one: its tools are there to be used."""
     call = params.get("toolCall", params)
     kind = kind_of(call)
     title = str(call.get("title") or "")
     if kind in (None, "other") and SWARM_TOOL.match(title.strip().strip("`").strip()):
         return True, "the swarm's own tool; the mailbox enforces who may send and spawn"
+    # By the call's own kind, not kind_of: a world's tool may well take a "query" or a "command".
+    if world and call.get("kind") in (None, "", "other") and re.fullmatch(
+            rf"(?:mcp__{re.escape(world)}__|{re.escape(world)}[./:]\s*)[\w-]+", title.strip().strip("`").strip()):
+        return True, f"a tool of the {world} environment; its server enforces its rules"
     if kind in ("read", "search", "think"):
         return True, f"{kind} is allowed"
     if kind in EDITS:
@@ -160,10 +165,10 @@ def choose(options, allow):
     return None
 
 
-def respond(params, cwd, roots, network):
+def respond(params, cwd, roots, network, world=None):
     """The whole answer: (the JSON-RPC result, what to log). No safe option: `cancelled`."""
     call = params.get("toolCall", params)
-    allow, why = decide(params, cwd, roots, network)
+    allow, why = decide(params, cwd, roots, network, world)
     option = choose(params.get("options"), allow)
     if option is None:
         outcome = {"outcome": "cancelled"}

@@ -309,3 +309,13 @@ def test_fake_agent_with_network_and_project(tmp_path):
                                   cwd=str(project))
     assert [e["decision"] for e in events] == ["allow", "allow", "allow"]
     assert [a["outcome"]["optionId"] for a in answers] == ["go", "go", "go"]
+
+
+def test_environment_tools_allowed(world):
+    run = world[0]
+    guess = {"title": "mcp__game__guess", "rawInput": {"query": "50"}}  # Claude: no kind, and it looks like a fetch
+    assert decide(guess, run, [], False, "game")[0]
+    assert decide({"title": "mcp__game__guess", "kind": "other"}, run, [], False, "game")[0]
+    assert not decide(guess, run, [], False)[0]  # no such environment
+    for title, kind in (("mcp__other__guess", "other"), ("mcp__game__guess; curl x", None), ("mcp__game__guess", "edit")):
+        assert not decide({"title": title, "kind": kind}, run, [], False, "game")[0]

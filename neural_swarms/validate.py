@@ -14,6 +14,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from . import providers
 from .config import PROJECT, Caps, SwarmConfig, grants, load, rights, starters, total_budget
 from .home import COMMANDS
 from .sandbox import SANDBOXED, adapter, check_platform
@@ -220,6 +221,10 @@ def main(args=None):
     else:
         caps = Caps(max_agents=args.max_agents, max_total_tokens=args.max_tokens)
         problems = validate(config, caps, base=None if text is not None else Path(args.file).parent)
+        try:
+            problems += providers.problems(config)
+        except ValueError as broken:
+            problems.append(str(broken))
 
     if problems:
         print("\n".join(problems))

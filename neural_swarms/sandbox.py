@@ -152,10 +152,11 @@ def wrap(command, name, run, agent_id, write, project=None, hide=(), readable=()
             Path(env[key]).mkdir(parents=True, exist_ok=True)
     if name == "codex-acp":
         # Codex would sandbox its own commands with sandbox-exec, which cannot nest inside ours.
-        # Ours is the fence; Codex still asks before acting, and the harness answers (permissions.py).
+        # Ours is the fence, and Codex doesn't ask before acting: it has no mode any more that asks
+        # about everything (see session_settings, which picks the mode its turns really use).
         # The key it logs in with stays in memory, not in an auth.json in the run.
         (Path(env["CODEX_HOME"]) / "config.toml").write_text(
-            'sandbox_mode = "danger-full-access"\napproval_policy = "untrusted"\ncli_auth_credentials_store = "ephemeral"\n')
+            'sandbox_mode = "danger-full-access"\napproval_policy = "never"\ncli_auth_credentials_store = "ephemeral"\n')
     roots = write_roots(run, agent_id, write, project)
     if name == "claude":
         return ["sandbox-exec", "-p", profile(roots, home_dir, hide, readable, CLAUDE_PATHS, CLAUDE_FILES), *command]
@@ -171,18 +172,24 @@ def auth_method(methods, env):
         names = [v["name"] for v in method.get("vars", [])]
         if method.get("type") == "env_var" and names and all(env.get(n) for n in names):
             return method["id"]
+        # codex-acp 2.x: one `api-key` login that doesn't say which variables it reads.
+        if method.get("id") == "api-key" and (env.get("CODEX_API_KEY") or env.get("OPENAI_API_KEY")):
+            return method["id"]
     return None
 
 
 def session_settings(name, session, model, effort=None):
     """The session/set_config_option calls that set a new session up: its model, its effort if
-    given, and for Claude the `default` permission mode, so it asks and the harness answers (its
-    own default, `auto`, has Claude decide). The adapter's options are the truth: a value it
+    given, and its mode. Claude: `default`, so it asks and the harness answers (its own default,
+    `auto`, has Claude decide). Codex: `agent-full-access`, as every other mode sandboxes its
+    commands, which can't nest inside our sandbox; ours is the fence. The adapter's options are the truth: a value it
     doesn't offer is an error here, not a silent default."""
     options = {o.get("category"): o for o in session.get("configOptions") or []}
     wanted = [("model", model, "model")] + ([("thought_level", effort, "effort")] if effort else [])
     if name == "claude-agent-acp":
         wanted.append(("mode", "default", "permission mode"))
+    if name == "codex-acp":
+        wanted.append(("mode", "agent-full-access", "mode"))
     calls = []
     for category, value, what in wanted:
         option = options.get(category)

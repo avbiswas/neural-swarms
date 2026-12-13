@@ -21,8 +21,11 @@ launch it; the harness runs it.
    exactly (a short name like `deepseek-v4.1-flash` is fine: the validator
    expands it to the one OpenRouter id it matches). Never invent or "correct"
    an id. Ask only if validate can't place it, or the user named no model.
-   **Agents** are neural-code unless the user says otherwise:
-   `command: [neuralcode, --acp]`.
+   **Agents:** run `neural-swarm providers` to see which agents are configured
+   (✓) and the `command` for each. Use what the user asked for; otherwise pick
+   from the configured ones. If none is, or the one they want isn't, ask the
+   user to run `neural-swarm providers add <name>` in their own terminal. Never
+   ask for an API key or handle one yourself.
 2. **Design the agents.** At least 2. Give each a distinct role, so no two
    agents do the same job. Prefer few, well-defined agents over many vague ones.
 3. **Write the swarm file** in the shape below, with every prompt inline

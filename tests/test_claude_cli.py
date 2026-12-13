@@ -161,6 +161,19 @@ def test_turns_start_then_resume_the_session(tmp_path, monkeypatch):
     assert env["TMPDIR"] == env["CLAUDE_CODE_TMPDIR"] == str(home / "tmp") and env["HOME"] == os.environ["HOME"]
 
 
+def test_environment_tools_need_no_asking(tmp_path, monkeypatch):
+    agent, _, calls = make_agent(tmp_path, monkeypatch)
+    agent.world = "game"
+
+    async def go():
+        await agent.open()
+        await agent.prompt("play")
+
+    asyncio.run(go())
+    args = json.loads(calls.read_text().splitlines()[0])["args"]
+    assert "mcp__game" in args[args.index("--allowedTools") + 1].split(",")
+
+
 def test_events_usage_and_cost(tmp_path, monkeypatch):
     agent, db, _ = make_agent(tmp_path, monkeypatch)
     checked = []

@@ -3,6 +3,7 @@
 ~/.neural-swarms/ (or $NEURAL_SWARMS_HOME):
   runs/<id>/            one folder per run: agents' folders, shared folders, events.db
   requests/             launch requests waiting for the supervisor
+  providers.json        the agents you set up and their API keys (see providers.py)
   supervisor.alive      the supervisor's heartbeat: {"pid", "url"}
   supervisor.log        what it printed
 """

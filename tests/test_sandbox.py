@@ -117,7 +117,7 @@ def test_codex_config_says_no_nested_sandbox_and_no_auth_file(run, on_mac):
     sandbox.wrap(["codex-acp"], "codex-acp", run, "me", [])
     config = (run / "homes" / "me" / ".codex" / "config.toml").read_text()
     assert 'sandbox_mode = "danger-full-access"' in config
-    assert 'approval_policy = "untrusted"' in config
+    assert 'approval_policy = "never"' in config
     assert 'cli_auth_credentials_store = "ephemeral"' in config
 
 
@@ -171,6 +171,9 @@ def test_auth_method_needs_its_variables():
     assert sandbox.auth_method(methods, {"CODEX_API_KEY": "x"}) == "codex-api-key"
     assert sandbox.auth_method(methods, {"OPENAI_API_KEY": ""}) is None
     assert sandbox.auth_method(None, {"OPENAI_API_KEY": "x"}) is None
+    plain = [{"id": "api-key", "name": "API Key"}, {"id": "chat-gpt", "name": "ChatGPT"}]  # codex-acp 2.x
+    assert sandbox.auth_method(plain, {"OPENAI_API_KEY": "x"}) == "api-key"
+    assert sandbox.auth_method(plain, {}) is None
 
 
 # ---------------------------------------------------------------- setting the session up
@@ -201,10 +204,12 @@ def test_settings_refuse_what_the_adapter_does_not_offer():
         sandbox.session_settings("claude-agent-acp", {"sessionId": "s"}, "sonnet")
 
 
-def test_codex_settings_leave_its_mode_alone():
-    session = {"sessionId": "s", "configOptions": [opt("mode", "mode", "x"), opt("model", "model", "gpt-5", "gpt-5-mini")]}
-    assert sandbox.session_settings("codex-acp", session, "gpt-5-mini") == [
-        ("session/set_config_option", {"sessionId": "s", "configId": "model", "value": "gpt-5-mini"})]
+def test_codex_settings_use_our_sandbox_only():
+    """Its other modes sandbox each command, which fails inside the harness's sandbox."""
+    session = {"sessionId": "s", "configOptions": [opt("mode", "mode", "agent", "agent-full-access"),
+                                                   opt("model", "model", "gpt-5", "gpt-5-mini")]}
+    calls = sandbox.session_settings("codex-acp", session, "gpt-5-mini")
+    assert [(c[1]["configId"], c[1]["value"]) for c in calls] == [("model", "gpt-5-mini"), ("mode", "agent-full-access")]
 
 
 # ---------------------------------------------------------------- setup: neural-code is unchanged
@@ -404,7 +409,8 @@ def open_agent(tmp_path, adapter, model, catalog, monkeypatch, env=None):
 
 CLAUDE = {"session": {"configOptions": CLAUDE_OPTIONS}}
 CODEX = {"auth": [{"id": "openai-api-key", "type": "env_var", "vars": [{"name": "OPENAI_API_KEY"}]}],
-         "session": {"configOptions": [{"id": "model", "category": "model", "options": [{"value": "gpt-5"}]}]}}
+         "session": {"configOptions": [{"id": "model", "category": "model", "options": [{"value": "gpt-5"}]},
+                                       {"id": "mode", "category": "mode", "options": [{"value": "agent-full-access"}]}]}}
 
 
 def test_claude_opens_in_its_home_and_picks_its_model(tmp_path, monkeypatch):
@@ -431,7 +437,8 @@ def test_claude_refuses_when_it_cannot_choose(tmp_path, monkeypatch):
 
 def test_codex_logs_in_with_the_key_and_picks_its_model(tmp_path, monkeypatch):
     agent, calls = open_agent(tmp_path, "codex-acp", "gpt-5", CODEX, monkeypatch, {"OPENAI_API_KEY": "k"})
-    assert [c["method"] for c in calls] == ["initialize", "authenticate", "session/new", "session/set_config_option"]
+    assert [c["method"] for c in calls] == ["initialize", "authenticate", "session/new",
+                                            "session/set_config_option", "session/set_config_option"]  # model, mode
     assert calls[1]["params"] == {"methodId": "openai-api-key"}
     assert calls[0]["CODEX_HOME"].endswith("homes/me/.codex") and calls[0]["KEY"] == "k"
 
@@ -603,3 +610,25 @@ def test_codex_usage_takes_each_sessions_last_total(tmp_path):
 def test_no_logs_no_tokens(tmp_path):
     assert sandbox.usage("claude-agent-acp", tmp_path)["prompt_tokens"] == 0
     assert sandbox.usage("codex-acp", tmp_path)["completion_tokens"] == 0
+
+
+def test_a_saved_key_reaches_its_agent_only(tmp_path, monkeypatch):
+    from neural_swarms import providers
+
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "from-env")
+    providers.write({"codex-acp": {"OPENAI_API_KEY": "saved"}, "claude-acp": {"ANTHROPIC_API_KEY": "other"}})
+    _, calls = open_agent(tmp_path, "codex-acp", "gpt-5", CODEX, monkeypatch)
+    assert calls[0]["KEY"] == "saved"
+    assert providers.keys("codex-acp") == {"OPENAI_API_KEY": "saved"}
+
+
+def test_a_broken_environment_fails_the_run_and_says_why(home, tmp_path):
+    (tmp_path / "world.py").write_text("raise ImportError('no mcp.py here')\n")
+    text = swarm_yaml("neuralcode", "neuralcode") + f"environment: {{name: game, command: [{sys.executable}, world.py]}}\n"
+    (tmp_path / "s.yaml").write_text(text)
+    run_id = swarm.launch(tmp_path / "s.yaml")
+    asyncio.run(swarm.run_swarm(run_id))
+    code, info = swarm.wait(run_id, 0)
+    assert code == 1
+    assert "the `game` environment didn't start: ImportError: no mcp.py here" in swarm.show(info)

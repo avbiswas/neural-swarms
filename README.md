@@ -13,10 +13,11 @@ Built step by step for a video on [Neural Breakdown with AVB](https://www.youtub
 
 ```bash
 uv tool install git+https://github.com/avbiswas/neural-swarms
-neural-swarm init   # installs the neural-swarm-god skill
+neural-swarm init        # installs the neural-swarm-god skill
+neural-swarm providers   # set up the agents you want to use
 ```
 
-You also need at least one [supported agent](#supported-agents) installed. Then open your coding agent in any folder and ask it for a swarm:
+You need at least one [supported agent](#supported-agents) installed and set up. Then open your coding agent in any folder and ask it for a swarm:
 
 > This repo is missing sentence counting. Use a neural-swarm with two Claude Code agents to add and review it.
 
@@ -149,6 +150,16 @@ You can mix these in one swarm. They need macOS, since the harness sandboxes the
 | Claude Code over ACP | `[claude-agent-acp]` | `ANTHROPIC_API_KEY` |
 | Codex over ACP | `[codex-acp]` | `OPENAI_API_KEY` |
 
+Set up the ones you want before you launch:
+
+```bash
+neural-swarm providers                    # what's configured, and pick some to set up
+neural-swarm providers add claude codex   # or name them: claude, codex, claude-acp, codex-acp
+neural-swarm providers remove codex       # forget one, and its key
+```
+
+For the CLIs this checks that you're logged in, and starts the login if you aren't. For the ACP versions it asks for the API key and saves it in `~/.neural-swarms/providers.json`. The file isn't encrypted, but only your user can read it, and the sandbox keeps agents out of it. Each agent only gets its own provider's key from there. `validate` and `launch` refuse a swarm that uses a provider you haven't set up.
+
 **Through their CLIs**, Claude Code and Codex use the login you already have, and count against your plan's usage limits. The harness runs `claude -p` or `codex exec` once per turn and resumes the same session each time. Your own Claude Code user settings and Codex config are left out.
 
 **Through [ACP](https://agentclientprotocol.com)** (Agent Client Protocol), they use API keys and get a home folder of their own in the run. Install the adapters first:
@@ -157,12 +168,10 @@ You can mix these in one swarm. They need macOS, since the harness sandboxes the
 npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp
 ```
 
-The supervisor keeps the keys it started with, so run `neural-swarm down` after changing one.
-
 Things to know:
 
 - The sandbox only lets them write where their policies allow, plus their own home or login folder (`~/.claude`, `~/.codex`).
-- `network: false` is best effort. Agents need the network to reach their model, so the sandbox leaves it open. For Claude Code and `codex-acp` the harness refuses fetches and commands that look like network use. For `[codex]` nothing is refused.
+- `network: false` is best effort. Agents need the network to reach their model, so the sandbox leaves it open. For Claude Code the harness refuses fetches and commands that look like network use. For Codex nothing is refused.
 - In a `private` swarm, use the ACP versions. The CLIs keep every session in your one login folder, where agents of the same kind could read each other's.
 
 A swarm file can only start programs on the harness's allowlist. To allow a different ACP agent, set `NEURAL_SWARMS_COMMANDS` to the full comma-separated list. The harness doesn't sandbox agents it doesn't know, so only add ones you trust.
@@ -222,14 +231,14 @@ agents:
     command: [claude]
     model: sonnet
     effort: low
-    budget_tokens: 100000
+    budget_tokens: 200000
     prompt: |
       You are ada, racing bob to find a secret number. Use the `guess` tool until someone wins.
   - id: bob
     command: [claude]
     model: sonnet
     effort: low
-    budget_tokens: 100000
+    budget_tokens: 200000
     prompt: |
       You are bob, racing ada to find a secret number. Use the `guess` tool until someone wins.
 ```

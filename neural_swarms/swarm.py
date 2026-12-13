@@ -1,6 +1,7 @@
 """The swarm harness: launch a swarm, get an ID, follow it.
 
   neural-swarm init                       install the neural-swarm-god skill for Claude Code and neural-code
+  neural-swarm providers                  set up the agents you have: logins and API keys (see providers.py)
   neural-swarm validate swarm.yaml        check a swarm file (or - for stdin)
   neural-swarm launch swarm.yaml          validate, start it, print its ID (- reads the file from stdin)
       --project .                         agents with `write: [project]` edit this folder directly
@@ -46,6 +47,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from . import providers
 from .config import PROJECT, Caps, grants, load, starters, total_budget
 from .home import HEARTBEAT, HOME, LOCK, LOG, REQUESTS, RUNS
 from .permissions import respond
@@ -90,7 +92,7 @@ def launch(path, caps=None, text=None, project=None):
     caps = caps or Caps()
     text = path.read_text() if text is None else text
     config = load(path, text)
-    problems = validate(config, caps, base=path.parent if path.is_file() else None)
+    problems = validate(config, caps, base=path.parent if path.is_file() else None) + providers.problems(config)
     project = Path(project).resolve() if project else None
     writers = [i for i, g in grants(config).items() if PROJECT in g["write"]]
     writers += [t.id for t in config.templates if any(
@@ -515,6 +517,9 @@ class Agent:
                 env["TEMPERATURE"] = str(self.spec["temperature"])
             if self.spec.get("effort"):
                 env["REASONING_EFFORT"] = self.spec["effort"]
+        saved = providers.keys(kind)  # what you saved for it wins over what's in the environment...
+        if saved:  # ...including the variables its program would prefer to the saved one
+            env = {k: v for k, v in env.items() if k not in ("CODEX_API_KEY", "ANTHROPIC_AUTH_TOKEN")} | saved
         self.proc = await asyncio.create_subprocess_exec(
             *command, cwd=self.cwd, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
@@ -525,7 +530,7 @@ class Agent:
         if kind == "codex-acp":  # it must be told which login to use; ours is the key in the environment
             login = auth_method(started.get("authMethods"), env)
             if not login:
-                raise RuntimeError("codex-acp needs OPENAI_API_KEY or CODEX_API_KEY in the environment")
+                raise RuntimeError("codex-acp needs OPENAI_API_KEY: run `neural-swarm providers add codex-acp`")
             await self.request("authenticate", {"methodId": login})
         mailbox = {"name": "swarm", "command": sys.executable, "env": [], "args": [
             str(HERE / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
@@ -605,7 +610,7 @@ class Agent:
                 self.flush()
                 # roots: the same folders its OS sandbox lets it write
                 roots = write_roots(self.run, self.id, self.grants.get("write", []), self.spec.get("cwd"))
-                result, what = respond(message["params"], self.cwd, roots, self.grants.get("network", False))
+                result, what = respond(message["params"], self.cwd, roots, self.grants.get("network", False), self.world)
                 log(self.db, self.id, "permission", **what)
                 self.send({"id": message["id"], "result": result})
 
@@ -685,7 +690,8 @@ class ClaudeAgent(Agent):
                 "--model", self.spec["model"], "--tools", CLAUDE_TOOLS,
                 "--setting-sources", "project,local",  # the project's settings, not your own
                 "--mcp-config", self.mcp, "--strict-mcp-config",
-                "--allowedTools", "mcp__swarm__send_message,mcp__swarm__spawn_agent",
+                "--allowedTools", "mcp__swarm__send_message,mcp__swarm__spawn_agent"
+                + (f",mcp__{self.world}" if self.world else ""),  # every tool of the environment
                 "--permission-mode", "default", "--permission-prompt-tool", "mcp__swarm__approve",
                 "--resume" if self.started else "--session-id", self.session]
         if self.spec.get("effort"):
@@ -1429,6 +1435,12 @@ class PostOffice:
                                        STARTUP_TIMEOUT)
             except Exception as failure:  # noqa: BLE001 - no world, nothing to do
                 log(self.db, self.env_name, "environment_error", error=f"{type(failure).__name__}: {failure}")
+                errors = self.folder / "logs" / f"{self.env_name}.stderr"
+                said = errors.read_text(errors="replace").strip().splitlines() if errors.exists() else []
+                why = f"the `{self.env_name}` environment didn't start: {said[-1] if said else failure}"
+                for agent in list(self.agents.values()):
+                    if agent.state != "failed":
+                        self.fail(agent, why)
                 return
         await asyncio.gather(*(open_one(a) for a in self.agents.values() if a.id in self.start))
         while True:
@@ -1728,7 +1740,7 @@ def show(info):
 
 
 def init():
-    """Install the neural-swarm-god skill for Claude Code and neural-code, and check what a swarm needs."""
+    """Install the neural-swarm-god skill for Claude Code and neural-code, and show which providers are set up."""
     skill = HERE / "skill" / "neural-swarm-god"
     for skills in (Path.home() / ".claude" / "skills", Path.home() / ".agents" / "skills"):
         target = skills / "neural-swarm-god"
@@ -1745,14 +1757,9 @@ def init():
         skills.mkdir(parents=True, exist_ok=True)
         target.symlink_to(skill)  # a link, not a copy: it stays the installed version's skill
         print(f"✓ skill installed: {target} -> {skill}")
-    print(f"✓ neuralcode: {shutil.which('neuralcode')}" if shutil.which("neuralcode")
-          else "✗ neuralcode isn't installed: https://github.com/avbiswas/neural-code")
-    env = Path(os.environ.get("NEURALCODE_HOME", Path.home() / ".agents")).expanduser() / "env"
-    found = agent_env(keys=True)  # what a neural-code agent will get: this environment, then that file
-    missing = [line for line in ("BASE_URL=https://openrouter.ai/api/v1", "API_KEY=...")
-               if not found.get(line.split("=")[0])]
-    print(f"✗ neural-code's API settings: put {' and '.join(missing)} in {env}" if missing
-          else "✓ neural-code's API settings: found")
+    print("\nproviders (set one up with `neural-swarm providers`):")
+    providers.show()
+    print()
     print(f"✓ runs will live in {HOME}")
     print("Now open Claude Code (or neural-code) in a project and ask it to use a swarm.")
 
@@ -1783,6 +1790,7 @@ def main():
     parser = argparse.ArgumentParser(prog="neural-swarm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init")
+    commands.add_parser("providers", add_help=False)  # its own parser: see providers.py
     commands.add_parser("validate", add_help=False)  # its own parser: see validate.py
     p = commands.add_parser("launch")
     p.add_argument("file", help="a swarm file, or - to read it from stdin")
@@ -1804,6 +1812,13 @@ def main():
     if sys.argv[1:2] == ["validate"]:
         from .validate import main as check
         return check(sys.argv[2:])
+    if sys.argv[1:2] == ["providers"]:
+        try:
+            return providers.main(sys.argv[2:], lambda: agent_env(keys=True))
+        except (KeyboardInterrupt, EOFError):
+            sys.exit("\nstopped")
+        except (ValueError, PermissionError) as broken:
+            sys.exit(str(broken))
     args = parser.parse_args()
 
     if args.command == "init":
