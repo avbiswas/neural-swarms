@@ -7,95 +7,244 @@ A minimal harness that gives birth to swarms of coding agents. Describe a proble
 
 https://github.com/user-attachments/assets/490cd51a-0541-4cf4-a768-75bd01db72d4
 
-> **Work in progress.** Being built step by step for a video on [Neural Breakdown with AVB](https://www.youtube.com/@avb_fj).
+Built step by step for a video on [Neural Breakdown with AVB](https://www.youtube.com/@avb_fj).
 
-## What works so far
-
-- **The `neural-swarm-god` skill** (`neural-swarm init` installs it for Claude Code and neural-code): describe a problem, get a validated swarm file with an agent per role, launch it, and get the result back. Works with any coding agent that reads skills.
-- **Any ACP agent can join a swarm.** The first one is [neural-code](https://github.com/avbiswas/neural-code), a minimal coding agent built in an earlier video.
-- **Agents message each other** with one tool, `send_message`. To wait, an agent ends its turn; a message wakes it up again, in the same conversation. A run ends when nobody is working and no mail is left.
-- **Who starts, and who may talk to whom, is set in the yaml.** `swarm.start` names the agents that begin; the rest sleep until their first message. Named `policies` say whom each agent may message and which shared folders it may write; anyone may answer a message sent to it.
-- **Swarms can work on your project.** Launched with `--project .`, agents whose policy says `write: [project]` edit your folder directly, like a coding agent you run there; everyone else can only read it. Nothing is committed for you, and `neural-swarm wait` lists every file that changed.
-- **Agents only see what they should.** Each agent writes only its own folder and the shared folders its policy names. Nothing can read the harness's own files (the event log, other agents' transcripts, other runs). With `swarm.private: true`, agents can't read each other's folders either, only the shared folders their policy names in `read` or `write`: for markets, games, anything with secrets. Agents have internet access unless a policy says `network: false`.
-- **Agents can act in a world.** A swarm's `environment` is an MCP server (a market, a game, a simulation) that the harness runs once for the whole run, outside every sandbox. Every agent gets its tools next to `send_message`, each call is tagged with who made it, and the world can message agents to wake them. Its state stays where no agent can read it, and no agent has to referee. See [`environments/`](environments/): a stock market (a calm bubble experiment, and BLOODBATH with inside tips and eliminations) and a GPT-2 training competition.
-- **Token budgets are enforced**, per agent and for the whole swarm, with estimated cost from public model prices.
-- **Launch returns an ID**, from any folder. The harness runs every agent and logs every event to SQLite (`~/.neural-swarms/runs/<id>/events.db`); `neural-swarm wait <id>` returns when it's done.
-- **Live web view**: every run's agents, token budgets, transcripts and files as they're written, plus a timeline of tool calls, messages and who was asleep, with replay.
-
-## Try it
+## Getting started
 
 ```bash
 uv tool install git+https://github.com/avbiswas/neural-swarms
-neural-swarm init   # installs the neural-swarm-god skill for Claude Code and neural-code
+neural-swarm init   # installs the neural-swarm-god skill
 ```
 
-Then open Claude Code (or neural-code) in any folder and ask it to use a swarm for something. Or by hand:
+You also need at least one [supported agent](#supported-agents) installed. Then open your coding agent in any folder and ask it for a swarm:
+
+> This repo is missing sentence counting. Use a neural-swarm with two Claude Code agents to add and review it.
+
+It designs the team, launches it, and gives you a link to follow the run live at http://localhost:8642.
+
+## Declarative design
+
+A swarm is one YAML file. It says who the agents are, what each one is told, who may talk to whom, what they may write, and how many tokens they may spend. The harness reads the file and does the rest:
+
+- **Runs the agents.** The ones in `start` begin right away. The others sleep, at no cost, until their first message.
+- **Delivers messages.** Agents talk with one tool, `send_message`. To wait for a reply, an agent ends its turn, and the message wakes it up in the same conversation. The run ends when nobody is working and no mail is left.
+- **Enforces the rules.** Messaging rights, folder access and token budgets are checked by the harness, not just asked for in a prompt.
+- **Records everything.** Each run gets an ID and its own folder in `~/.neural-swarms/runs/<id>/`, with every event in a SQLite file. The web view shows transcripts, messages, files and a timeline you can replay.
+
+So you can read a swarm before you run it, and launch the same file again with a different model or budget.
+
+## Writing the YAML
+
+Your coding agent can already do this for you: the `neural-swarm-god` skill teaches it the format, and it validates the file before launching. Write it by hand when you want full control, or to understand what your agent came up with.
+
+Here is a full swarm, where one agent changes your project and another reviews the change:
+
+```yaml
+name: sentence-count
+goal: "Add sentence counting to this project, with tests"
+
+policies:
+  builder:  {send: [reviewer], write: [project]}
+  reviewer: {send: [builder]}
+
+swarm:
+  start: [builder]
+  budget_tokens: 400000
+
+agents:
+  - id: builder
+    command: [claude]
+    model: sonnet
+    effort: low
+    budget_tokens: 300000
+    policies: [builder]
+    prompt: |
+      You add sentence counting to this project, with tests. Run the tests.
+      When they pass, ask `reviewer` to review your change, and fix what it finds.
+
+  - id: reviewer
+    command: [claude]
+    model: sonnet
+    effort: low
+    budget_tokens: 200000
+    policies: [reviewer]
+    prompt: |
+      You review the change `builder` makes to this project. Read the code, look for bugs
+      and missing tests, and reply with what to fix, or that it looks good. You don't edit files.
+```
+
+Check it, then launch it from your project's folder:
 
 ```bash
-neural-swarm validate swarm.yaml   # check a swarm file (- reads it from stdin)
-neural-swarm launch swarm.yaml     # prints the run's ID and a link to follow it
-neural-swarm wait <id>             # returns when it's done, with what happened
-neural-swarm watch <id>            # or follow it live in the terminal
-neural-swarm ls                    # every run
-neural-swarm stop <id>
+neural-swarm validate swarm.yaml
+neural-swarm launch swarm.yaml --project .   # prints the run's ID and a link
+neural-swarm wait <id>                       # how it ended, and which files changed
 ```
 
-The first launch starts a supervisor and the web view at http://localhost:8642 in the background (`neural-swarm down` stops it): every run, `#/run/<id>` goes straight to one (keys `1`–`9` jump to an agent, `Esc` back to the overview). Everything lives in `~/.neural-swarms`; nothing is written into your project.
+`--project` is only needed when a policy says `write: [project]`. Those agents edit your real files, and are told not to commit, so you can review the changes yourself.
 
-Agents may only run programs you allow: `neuralcode`, `claude-agent-acp`, `codex-acp`, `claude` and `codex` by default (set `NEURAL_SWARMS_COMMANDS` to change it).
+### `agents`: who is in the swarm
 
-## Claude Code and Codex agents (macOS)
+| field | |
+|---|---|
+| `id` | its name: lowercase letters, digits and dashes |
+| `command` | how to start it (see [supported agents](#supported-agents)) |
+| `model` | a model name the agent knows, like `sonnet` for Claude Code |
+| `budget_tokens` | its own limit across all its turns; it is stopped when it runs out |
+| `prompt` or `prompt_file` | what it is told. The harness adds where its folders are, who its teammates are and how to message them |
+| `policies` | which of the policies below it gets |
+| `effort` | optional: how hard it thinks (`low`, `medium`, `high`, ...) |
+| `max_turns`, `turn_minutes` | optional: how many turns it may take (default 20), and how long each may run (default 15) |
 
-Claude Code and Codex can join a swarm through their ACP adapters. They have no sandbox of their own, so the harness runs each one under `sandbox-exec` and answers their "may I?" questions from the agent's policies. macOS only.
+### `policies`: what each agent may do
+
+Policies are named sets of permissions that you attach to agents:
+
+| field | |
+|---|---|
+| `send` | who it may start a conversation with: agent ids, or `["*"]` for everyone. Anyone may reply to a message sent to them |
+| `write` | which shared folders it may write, or `project` for your own folder |
+| `read` | which shared folders it may read, when the swarm is private |
+| `network: false` | no internet (on by default) |
+| `spawn` | which templates it may create new agents from, e.g. `{templates: [writer], max: 4, depth: 1}` |
+
+Every agent can also write its own folder. Leave `policies` out of the file entirely, and everyone may message everyone and write every shared folder. Once the file has policies, every agent has to list its own (`[]` is fine).
+
+### `swarm`: settings for the whole team
+
+| field | |
+|---|---|
+| `start` | who begins; default: everyone |
+| `shared` | folders the team works in together, e.g. `[story]` |
+| `budget_tokens` | a limit for the whole swarm; default: the agents' budgets added up |
+| `private: true` | agents can't read each other's folders. For games, markets, anything with secrets |
+
+### `templates`: agents created during the run
+
+For when you don't know how many agents you need. A template has the same fields as an agent, but isn't started at launch. An agent whose policy has `spawn` creates agents from it, paid for out of its own budget and never with more rights than it has itself.
+
+### `environment`: a world to act in
+
+See [External environments](#external-environments).
+
+### Limits and commands
+
+A swarm can have up to 8 agents and 2,000,000 tokens. Raise that with `--max-agents` and `--max-tokens`, on both `validate` and `launch`.
+
+```bash
+neural-swarm ls           # every run
+neural-swarm watch <id>   # follow one in the terminal
+neural-swarm stop <id>    # stop one early
+neural-swarm down         # stop the background supervisor and web view
+```
+
+## Supported agents
+
+You can mix these in one swarm. They need macOS, since the harness sandboxes them with `sandbox-exec`.
+
+| agent | `command` | runs on |
+|---|---|---|
+| Claude Code | `[claude]` | your Claude login (Pro or Max) |
+| Codex | `[codex]` | your ChatGPT login |
+| Claude Code over ACP | `[claude-agent-acp]` | `ANTHROPIC_API_KEY` |
+| Codex over ACP | `[codex-acp]` | `OPENAI_API_KEY` |
+
+**Through their CLIs**, Claude Code and Codex use the login you already have, and count against your plan's usage limits. The harness runs `claude -p` or `codex exec` once per turn and resumes the same session each time. Your own Claude Code user settings and Codex config are left out.
+
+**Through [ACP](https://agentclientprotocol.com)** (Agent Client Protocol), they use API keys and get a home folder of their own in the run. Install the adapters first:
 
 ```bash
 npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp
-export ANTHROPIC_API_KEY=...   # for claude-agent-acp
-export OPENAI_API_KEY=...      # for codex-acp
 ```
 
-```yaml
-agents:
-  - {id: builder, command: [claude-agent-acp], model: sonnet, effort: low, budget_tokens: 300000, prompt: ...}
-  - {id: checker, command: [codex-acp], model: <a Codex model>, budget_tokens: 300000, prompt: ...}
+The supervisor keeps the keys it started with, so run `neural-swarm down` after changing one.
+
+Things to know:
+
+- The sandbox only lets them write where their policies allow, plus their own home or login folder (`~/.claude`, `~/.codex`).
+- `network: false` is best effort. Agents need the network to reach their model, so the sandbox leaves it open. For Claude Code and `codex-acp` the harness refuses fetches and commands that look like network use. For `[codex]` nothing is refused.
+- In a `private` swarm, use the ACP versions. The CLIs keep every session in your one login folder, where agents of the same kind could read each other's.
+
+A swarm file can only start programs on the harness's allowlist. To allow a different ACP agent, set `NEURAL_SWARMS_COMMANDS` to the full comma-separated list. The harness doesn't sandbox agents it doesn't know, so only add ones you trust.
+
+## External environments
+
+A swarm can act in a world: a game, a market, a competition. The world is an MCP server that you write. The harness runs one copy for the whole run, and every agent gets its tools next to `send_message`.
+
+This way the rules live in code, and no agent has to be the referee. The server runs outside the agents' sandboxes and keeps its state in a folder they can't read. The harness tags each call with the agent that made it, and the world can message agents to wake them up, for example when a new round opens.
+
+### Example: a guessing game
+
+**1. Write the world.** Copy [`environments/mcp.py`](environments/mcp.py) into a new folder. It handles the MCP side, so `server.py` only needs a list of tools and a function that answers them:
+
+```python
+import random
+from mcp import args, send, serve
+
+a = args()                      # a.dir: the world's private folder; a.agents: who is in the run
+secret = random.randint(1, 100)
+winner = None
+
+TOOLS = [{
+    "name": "guess",
+    "description": "Guess the secret number, from 1 to 100. The first agent to find it wins.",
+    "inputSchema": {"type": "object", "properties": {"number": {"type": "integer"}}, "required": ["number"]},
+}]
+
+def call(caller, tool, arguments):          # caller: the agent's id, set by the harness
+    global winner
+    number = arguments["number"]
+    if winner:
+        return f"It's over: {winner} won.", False
+    if number != secret:
+        return "Too low." if number < secret else "Too high.", False
+    winner = caller
+    for agent in a.agents:
+        if agent != caller:
+            send(agent, f"{caller} found the number. It was {secret}.")   # wakes them up
+    return "Correct, you win!", False       # (what the agent sees, is it an error)
+
+serve("game", TOOLS, call)
 ```
 
-- `neuralcode`, `claude-agent-acp`, `codex-acp`, `claude` and `codex` are allowed by default; `NEURAL_SWARMS_COMMANDS` (comma-separated) replaces that list.
-- `model:` is one of the adapter's own models (Claude: `sonnet`, `opus`, `haiku`, ...), not an OpenRouter id, and `effort:` (`low` ... `max`) how hard it thinks. It is not checked at validate time: at startup the harness asks the adapter to use it, and the agent fails if the adapter has no such model.
-- Keys come from the environment of the supervisor, which keeps the environment it started with: after changing a key, `neural-swarm down` and launch again. Your own `~/.claude` and `~/.codex` logins are deliberately not used, and keys are never written into a run.
-- Budgets hold for them too: neither adapter reports tokens over ACP, so the harness reads them from the logs each one keeps in its home, every few seconds while it works. No $ estimate for them (their prices aren't OpenRouter's).
-- Each agent gets its own home in `runs/<id>/homes/<agent>/` (config, caches, temp): nothing of yours leaks in, and nothing lands in your real home.
-- The sandbox lets them read everything but write only their own folder and home, the shared folders their policy grants, and your project only with `write: [project]` (never `.git`).
-- Edits, commands and fetches are approved by the harness from the policies: a write outside those folders is refused, and so is anything it doesn't recognise. "Always allow" is never chosen.
-- **`network` is a tool policy here, not a kernel one.** The adapters must reach their model's API, so the sandbox leaves the network open whatever the policy says. With `network: false`, the harness refuses fetches and shell commands that look like network use (curl, git clone, pip install, URLs, ...). That is best-effort text matching: code an agent writes and runs can still open a connection. File writes are fenced by the kernel either way. (neural-code's `network: false` is kernel-enforced.)
-
-## Claude Code on your subscription (macOS)
-
-`command: [claude]` runs the `claude` CLI itself, unmodified, on the login you already use (Pro or Max): no API key, and usage counts against your plan's limits like any other Claude Code session you run.
+**2. Name it in the swarm file**, `guess.yaml`, in the same folder:
 
 ```yaml
-agents:
-  - {id: builder, command: [claude], model: sonnet, effort: low, budget_tokens: 300000, prompt: ...}
-```
+name: guessing-game
+goal: "Two agents race to find a secret number"
 
-- Each turn is one `claude -p` with stream-json in and out; the first starts the session, later turns resume it, so the agent remembers everything.
-- Its permission questions go to the swarm's own MCP server (`--permission-prompt-tool`), which answers from the agent's policies, as for the ACP agents. Messaging teammates never needs asking.
-- It runs under the same `sandbox-exec` fence, plus write access to your `~/.claude`, `~/.claude.json` and Claude's log cache, where your login and its sessions live. Your user-level settings, hooks and skills are left out (`--setting-sources project,local`).
-- `ANTHROPIC_API_KEY` is removed from its environment: `claude -p` would otherwise bill the key instead of your plan.
-- Budgets count every model call as it happens; the $ shown is what the API would have charged, not what your plan costs.
-
-## Codex on your subscription (macOS)
-
-`command: [codex]` runs the `codex` CLI on your ChatGPT login, the same way: each turn is one `codex exec --json`, later turns `exec resume` the thread. Its own sandbox can't nest inside ours, so it runs with none and the harness's `sandbox-exec` fence is the only one (writes: its grants and `~/.codex`). Your Codex config is ignored, and usage counts against your plan. Plans have usage limits, and a long competition can hit them: an agent that hits one stops.
-
-## Environments
-
-A swarm can act in a world: a market, a game, a competition. The world is an MCP server named in the swarm file, and the harness runs one copy for the whole run, outside every sandbox. Every agent gets its tools next to `send_message`. So the rules live in code instead of a referee agent's prompt: each call says which agent made it, the hidden state stays hidden, and the world can message agents when something happens (a round opens, time is up).
-
-```yaml
 environment:
-  name: market
-  command: [python3, server.py, --game, bloodbath]
+  name: game                       # agents see its tools as the `game` MCP server
+  command: [python3, server.py]    # a relative file is next to the swarm file
+
+agents:
+  - id: ada
+    command: [claude]
+    model: sonnet
+    effort: low
+    budget_tokens: 100000
+    prompt: |
+      You are ada, racing bob to find a secret number. Use the `guess` tool until someone wins.
+  - id: bob
+    command: [claude]
+    model: sonnet
+    effort: low
+    budget_tokens: 100000
+    prompt: |
+      You are bob, racing ada to find a secret number. Use the `guess` tool until someone wins.
 ```
 
-[`environments/`](environments/) has the plumbing (`mcp.py`) and three to try: a calm stock market experiment, BLOODBATH (the same market with inside tips, short selling, private deals and an elimination every round), and a GPT-2 training contest between Team Claude and Team Codex.
+**3. Launch it:**
+
+```bash
+neural-swarm launch guess.yaml
+```
+
+The harness starts the server with `--dir` (its private folder) and `--agents` (who is in the run), which `args()` reads for you. Anything after the script in `command` is passed along too, so a world can have its own options. Don't `print` in the server, since stdout carries the MCP messages: use stderr, which ends up in the run's `logs/` folder.
+
+### Ready to run
+
+- [`environments/market/`](environments/market/): a stock market. `bubble.yaml` is the classic bubble experiment with 8 models, and `bloodbath.yaml` adds inside tips, short selling, private deals and an elimination every round.
+- [`environments/gpt2-adder/`](environments/gpt2-adder/): Team Claude against Team Codex, training the smallest GPT-2 that can add.
+
+Each swarm file says at the top how to launch it. Set each agent's `command` and `model` to ones you have. [`environments/README.md`](environments/README.md) has more on how environments work.
