@@ -1748,8 +1748,11 @@ def init():
     print(f"✓ neuralcode: {shutil.which('neuralcode')}" if shutil.which("neuralcode")
           else "✗ neuralcode isn't installed: https://github.com/avbiswas/neural-code")
     env = Path(os.environ.get("NEURALCODE_HOME", Path.home() / ".agents")).expanduser() / "env"
-    print("✓ API keys: found" if env.is_file() and env.stat().st_size or os.environ.get("OPENROUTER_API_KEY")
-          else f"✗ no API keys: put OPENROUTER_API_KEY=... in {env}")
+    found = agent_env(keys=True)  # what a neural-code agent will get: this environment, then that file
+    missing = [line for line in ("BASE_URL=https://openrouter.ai/api/v1", "API_KEY=...")
+               if not found.get(line.split("=")[0])]
+    print(f"✗ neural-code's API settings: put {' and '.join(missing)} in {env}" if missing
+          else "✓ neural-code's API settings: found")
     print(f"✓ runs will live in {HOME}")
     print("Now open Claude Code (or neural-code) in a project and ask it to use a swarm.")
 
