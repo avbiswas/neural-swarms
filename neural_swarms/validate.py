@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from . import providers
 from .config import PROJECT, Caps, SwarmConfig, grants, load, rights, starters, total_budget
 from .home import COMMANDS
-from .sandbox import SANDBOXED, adapter, check_platform
+from .sandbox import SANDBOXED, adapter, check_platform, warning
 
 
 def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> list[str]:
@@ -234,6 +234,8 @@ def main(args=None):
     for short, full in RESOLVED.items():
         print(f"model {short} = {full}")
     print(f"OK: {len(config.agents)} agents, {total_budget(config):,} tokens in total{pool}")
+    if any(adapter(a.command) in SANDBOXED for a in [*config.agents, *config.templates]) and warning():
+        print(f"note: {warning()}")
 
 
 if __name__ == "__main__":
