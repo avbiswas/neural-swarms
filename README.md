@@ -17,6 +17,8 @@ neural-swarm init        # installs the neural-swarm-god skill
 neural-swarm providers   # set up the agents you want to use
 ```
 
+It runs on macOS, Linux and Windows. On Linux, also install bubblewrap (`sudo apt install bubblewrap`), so Claude Code and Codex agents run in a sandbox; see [Supported agents](#supported-agents).
+
 You need at least one [supported agent](#supported-agents) installed and set up. Then open your coding agent in any folder and ask it for a swarm:
 
 > This repo is missing sentence counting. Use a neural-swarm with two Claude Code agents to add and review it.
@@ -156,7 +158,15 @@ neural-swarm down         # stop the background supervisor and web view
 
 ## Supported agents
 
-You can mix these in one swarm. They need macOS, since the harness sandboxes them with `sandbox-exec`.
+You can mix these in one swarm. The harness runs Claude Code and Codex agents in the OS sandbox the machine has:
+
+| OS | sandbox |
+|---|---|
+| macOS | `sandbox-exec`, built in |
+| Linux | bubblewrap: `sudo apt install bubblewrap` (or `dnf install bubblewrap`) |
+| Windows | none |
+
+Without one (Windows, Linux without bubblewrap, or a container that won't let it run) they still run, and `validate` and `launch` warn you: only the harness's permission check, and Codex's own sandbox, limit what they write, and a shell command could get past them. Set `NEURAL_SWARMS_SANDBOX=required` to refuse to run them that way, or `off` to never sandbox them. In Docker, bubblewrap works for a non-root user with Docker's default settings, but not as root.
 
 | agent | `command` | runs on |
 |---|---|---|
@@ -173,7 +183,7 @@ neural-swarm providers add claude codex   # or name them: claude, codex, claude-
 neural-swarm providers remove codex       # forget one, and its key
 ```
 
-For the CLIs this checks that you're logged in, and starts the login if you aren't. For the ACP versions it asks for the API key and saves it in `~/.neural-swarms/providers.json`. The file isn't encrypted, but only your user can read it, and the sandbox keeps agents out of it. Each agent only gets its own provider's key from there. `validate` and `launch` refuse a swarm that uses a provider you haven't set up.
+For the CLIs this checks that you're logged in, and starts the login if you aren't. On a machine with no browser (a server, a container), run `claude setup-token` somewhere you can log in and set the token it prints as `CLAUDE_CODE_OAUTH_TOKEN` where the harness runs; it still counts against your plan. For the ACP versions it asks for the API key and saves it in `~/.neural-swarms/providers.json`. The file isn't encrypted, but only your user can read it, and the sandbox (where there is one) keeps agents out of it. Each agent only gets its own provider's key from there. `validate` and `launch` refuse a swarm that uses a provider you haven't set up.
 
 **Through their CLIs**, Claude Code and Codex use the login you already have, and count against your plan's usage limits. The harness runs `claude -p` or `codex exec` once per turn and resumes the same session each time. Your own Claude Code user settings and Codex config are left out.
 
@@ -185,7 +195,7 @@ npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-
 
 Things to know:
 
-- The sandbox only lets them write where their policies allow, plus their own home or login folder (`~/.claude`, `~/.codex`).
+- The sandbox only lets them write where their policies allow, plus their own home or login folder (`~/.claude`, `~/.codex`). With no OS sandbox, the harness's permission check holds Claude Code to the same folders, and Codex runs in its own sandbox, opened to those folders.
 - `network: false` is best effort. Agents need the network to reach their model, so the sandbox leaves it open. For Claude Code the harness refuses fetches and commands that look like network use. For Codex nothing is refused.
 - In a `private` swarm, use the ACP versions. The CLIs keep every session in your one login folder, where agents of the same kind could read each other's.
 

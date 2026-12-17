@@ -106,7 +106,7 @@ def logged_in(name):
     """Does the CLI have a login of its own? Asked without any API keys, as its agents run."""
     env = {k: v for k, v in os.environ.items()
            if k not in ("CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME")
-           and not k.startswith("CLAUDE_CODE_")}
+           and (not k.startswith("CLAUDE_CODE_") or k == "CLAUDE_CODE_OAUTH_TOKEN")}  # the token is a login
     try:
         return subprocess.run(PROVIDERS[name]["status"], env=env, stdin=subprocess.DEVNULL, capture_output=True,
                               timeout=30).returncode == 0

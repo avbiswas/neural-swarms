@@ -27,6 +27,21 @@ def run(tmp_path):
 @pytest.fixture
 def on_mac(monkeypatch):
     monkeypatch.setattr(sandbox, "check_platform", lambda: None)  # wrapping works on any machine
+    monkeypatch.setattr(sandbox, "backend", lambda: "seatbelt")
+
+
+@pytest.fixture
+def on_linux(monkeypatch):
+    monkeypatch.setattr(sandbox, "check_platform", lambda: None)
+    monkeypatch.setattr(sandbox, "backend", lambda: "bubblewrap")
+
+
+@pytest.fixture
+def unsandboxed(monkeypatch):
+    """Windows, or Linux without a working bwrap."""
+    monkeypatch.setattr(sandbox, "backend", lambda: None)
+    monkeypatch.setattr(sandbox, "missing", lambda: "bubblewrap isn't installed")
+    monkeypatch.delenv("NEURAL_SWARMS_SANDBOX", raising=False)
 
 
 def fake_program(folder, name, body="#!/bin/sh\nexit 0\n"):
@@ -121,18 +136,115 @@ def test_codex_config_says_no_nested_sandbox_and_no_auth_file(run, on_mac):
     assert 'cli_auth_credentials_store = "ephemeral"' in config
 
 
-def test_refuses_outside_macos(run, monkeypatch):
-    monkeypatch.setattr(sys, "platform", "linux")
-    with pytest.raises(RuntimeError, match="macOS"):
+def test_without_an_os_sandbox_the_command_runs_as_it_is(run, unsandboxed):
+    assert sandbox.check_platform() is None
+    assert sandbox.wrap(["/bin/claude-agent-acp", "--x"], "claude-agent-acp", run, "me", ["notes"]) == [
+        "/bin/claude-agent-acp", "--x"]
+    assert (sandbox.home(run, "me") / ".claude").is_dir()  # still a home of its own in the run
+    assert "no OS sandbox" in sandbox.warning() and "bubblewrap" in sandbox.warning()
+
+
+def test_unfenced_codex_uses_its_own_sandbox(run, unsandboxed, tmp_path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    sandbox.wrap(["codex-acp"], "codex-acp", run, "me", ["notes", "project"], project)
+    config = (sandbox.home(run, "me") / ".codex" / "config.toml").read_text()
+    assert 'sandbox_mode = "workspace-write"' in config and "danger-full-access" not in config
+    assert "[sandbox_workspace_write]" in config and "network_access = true" in config
+    assert json.dumps(str(project.resolve())) in config and json.dumps(str((run / "shared" / "notes").resolve())) in config
+    assert 'cli_auth_credentials_store = "ephemeral"' in config
+    args = sandbox.codex_sandbox_args([project])
+    assert args[:2] == ["-s", "workspace-write"] and f"writable_roots={json.dumps([str(project)])}" in " ".join(args)
+
+
+def test_required_refuses_without_an_os_sandbox(run, unsandboxed, monkeypatch):
+    monkeypatch.setenv("NEURAL_SWARMS_SANDBOX", "required")
+    with pytest.raises(RuntimeError, match="need an OS sandbox.*bubblewrap"):
         sandbox.wrap(["codex-acp"], "codex-acp", run, "me", [])
     assert not (run / "homes").exists()
 
 
-def test_refuses_without_sandbox_exec(run, monkeypatch):
+def test_off_never_wraps(run, monkeypatch):
+    monkeypatch.setenv("NEURAL_SWARMS_SANDBOX", "off")
+    assert sandbox.backend() is None
+    assert sandbox.wrap(["claude"], "claude", run, "me", []) == ["claude"]
+    assert "NEURAL_SWARMS_SANDBOX=off" in sandbox.warning()
+
+
+def test_backend_per_platform(monkeypatch):
+    monkeypatch.delenv("NEURAL_SWARMS_SANDBOX", raising=False)
+    monkeypatch.setattr(sandbox, "bwrap_works", lambda: True)
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: "/usr/bin/" + name)
+    for platform, kind in (("darwin", "seatbelt"), ("linux", "bubblewrap"), ("win32", None)):
+        monkeypatch.setattr(sys, "platform", platform)
+        assert sandbox.backend() == kind
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sandbox, "bwrap_works", lambda: False)  # installed, but the container forbids it
+    assert sandbox.backend() is None and "doesn't work here" in sandbox.missing()
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(sandbox.shutil, "which", lambda name: None)
-    with pytest.raises(RuntimeError, match="sandbox-exec"):
-        sandbox.wrap(["codex-acp"], "codex-acp", run, "me", [])
+    assert sandbox.backend() is None and "sandbox-exec" in sandbox.missing()
+
+
+def test_windows_program_names_are_adapters():
+    assert sandbox.adapter(["claude.cmd"]) == "claude"  # what shutil.which finds for an npm install
+    assert sandbox.adapter(["codex.exe", "exec"]) == "codex"
+    assert sandbox.adapter(["claude-agent-acp.CMD"]) == "claude-agent-acp"
+    assert sandbox.adapter(["python.exe"]) is None
+
+
+# ---------------------------------------------------------------- bubblewrap
+
+def test_bwrap_wrap_is_an_argv(run, on_linux):
+    argv = sandbox.wrap(["/bin/claude-agent-acp", "--model", "a b; rm -rf /"], "claude-agent-acp", run, "me", ["notes"])
+    assert argv[:len(sandbox.BWRAP)] == sandbox.BWRAP
+    assert argv[-4:] == ["--", "/bin/claude-agent-acp", "--model", "a b; rm -rf /"]
+    binds = list(zip(argv, argv[1:]))
+    assert ("--bind", str((run / "shared" / "notes").resolve())) in binds
+    assert ("--bind", str(sandbox.home(run, "me"))) in binds
+    assert ("--bind", str((run / "shared" / "other").resolve())) not in binds
+
+
+def test_bwrap_layers_hide_then_bind_back(run, tmp_path):
+    project = tmp_path / "project"
+    (project / ".git").mkdir(parents=True)
+    home = sandbox.home(run, "me")
+    roots = sandbox.write_roots(run, "me", ["project"], project)
+    args = sandbox.bwrap_args(roots, home, hide=[run.resolve()], readable=[(run / "shared" / "other").resolve()])
+    steps = [(args[i], args[i + 1]) for i in range(len(args)) if args[i].startswith("--")]
+    assert steps[0] == ("--tmpfs", str(run.resolve()))  # the run, hidden first...
+    assert ("--ro-bind", str((run / "shared" / "other").resolve())) in steps  # ...then what it may read
+    assert ("--bind", str(project.resolve())) in steps and home.is_dir()  # a writable folder is made if missing
+    assert steps[-1] == ("--ro-bind", str(project.resolve() / ".git"))  # .git last: read-only over the project
+
+
+def test_bwrap_claude_cli_writes_its_own_files(run, on_linux, tmp_path, monkeypatch):
+    claude_dir, claude_json = tmp_path / "h" / ".claude", tmp_path / "h" / ".claude.json"
+    claude_dir.mkdir(parents=True)
+    claude_json.write_text("{}")
+    monkeypatch.setattr(sandbox, "CLAUDE_PATHS", [claude_dir])
+    monkeypatch.setattr(sandbox, "CLAUDE_FILE", claude_json)
+    argv = sandbox.wrap(["claude"], "claude", run, "me", [])
+    binds = list(zip(argv, argv[1:]))
+    assert ("--bind", str(claude_dir)) in binds and ("--bind", str(claude_json)) in binds
+
+
+def test_agent_env_keeps_a_system_pythons_bin(monkeypatch):
+    """A Docker image's python lives in /usr/local: its bin is everyone's, not ours to drop."""
+    monkeypatch.setattr(sys, "prefix", "/usr/local")
+    monkeypatch.setattr(sys, "base_prefix", "/usr/local")
+    monkeypatch.setenv("PATH", os.pathsep.join(["/usr/local/bin", "/usr/bin"]))
+    assert swarm.agent_env()["PATH"] == os.pathsep.join(["/usr/local/bin", "/usr/bin"])
+
+
+def test_agent_env_drops_only_our_venv(monkeypatch, tmp_path):
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    monkeypatch.setattr(swarm, "WINDOWS", False)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(venv / "bin"), str(venv) + "-other/bin", "/usr/bin"]))
+    assert swarm.agent_env()["PATH"] == os.pathsep.join([str(venv) + "-other/bin", "/usr/bin"])
 
 
 # ---------------------------------------------------------------- environment
@@ -264,6 +376,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(swarm, "REQUESTS", tmp_path / "requests")
     monkeypatch.setattr(swarm, "ensure_supervisor", lambda *a, **k: True)
     monkeypatch.setattr(sandbox, "check_platform", lambda: None)
+    monkeypatch.setattr(sandbox, "backend", lambda: "seatbelt")
+    monkeypatch.setattr(swarm, "sandbox_backend", lambda: "seatbelt")
     monkeypatch.setattr(validate, "check_platform", lambda: None)
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("offline")))
     return runs
@@ -299,9 +413,9 @@ def test_launch_without_project_grant_leaves_project_read_only(home, tmp_path):
     assert claude["cwd"] is None and str(project.resolve()) not in claude["command"][2]
 
 
-def test_launch_refuses_adapters_outside_macos(home, tmp_path, monkeypatch):
-    monkeypatch.setattr(validate, "check_platform", lambda: "Claude Code and Codex agents need macOS")
-    with pytest.raises(ValueError, match="a1: Claude Code and Codex agents need macOS"):
+def test_launch_refuses_adapters_when_a_sandbox_is_required(home, tmp_path, monkeypatch):
+    monkeypatch.setattr(validate, "check_platform", lambda: "Claude Code and Codex agents need an OS sandbox")
+    with pytest.raises(ValueError, match="a1: Claude Code and Codex agents need an OS sandbox"):
         swarm.launch(tmp_path / "s.yaml", text=swarm_yaml("neuralcode", "claude-agent-acp"))
     assert not list(home.iterdir())  # nothing was created for a refused swarm
 
@@ -536,7 +650,7 @@ def sandboxed(run, tmp_path):
     """Run a shell command under the generated profile; skip if macOS won't (nested, or not macOS)."""
     project = tmp_path / "project"
     (project / ".git").mkdir(parents=True)
-    if sandbox.check_platform():
+    if sandbox.backend() != "seatbelt":
         pytest.skip("not macOS")
     roots = sandbox.write_roots(run, "me", ["notes"], project)
     (sandbox.home(run, "me") / "tmp").mkdir(parents=True)  # wrap() makes it when an agent starts
@@ -563,7 +677,7 @@ def test_real_sandbox_allows_roots_and_denies_the_rest(sandboxed, tmp_path):
 
 
 def test_real_sandbox_keeps_git_read_only(run, tmp_path):
-    if sandbox.check_platform():
+    if sandbox.backend() != "seatbelt":
         pytest.skip("not macOS")
     project = tmp_path / "project"
     (project / ".git").mkdir(parents=True)
@@ -574,6 +688,56 @@ def test_real_sandbox_keeps_git_read_only(run, tmp_path):
         return subprocess.run(["sandbox-exec", "-p", text, "/bin/sh", "-c", script], capture_output=True).returncode
     assert go(f"echo x > {project}/file") == 0
     assert go(f"echo x > {project}/.git/HEAD") != 0
+
+
+def test_launch_without_an_os_sandbox_records_it(home, tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "backend", lambda: None)
+    monkeypatch.setattr(swarm, "sandbox_backend", lambda: None)
+    run_id = swarm.launch(tmp_path / "s.yaml", text=swarm_yaml("neuralcode", "claude-agent-acp", "codex-acp"))
+    nc, claude, codex = json.loads((home / run_id / "swarm.json").read_text())["agents"]
+    assert nc["sandbox"] is None and claude["sandbox"] is None and codex["sandbox"] is None
+    assert claude["command"][0].endswith("claude-agent-acp") and codex["command"][0].endswith("codex-acp")
+
+
+def test_unfenced_codex_acp_picks_its_agent_mode():
+    opt = lambda cid, cat, *values: {"id": cid, "category": cat, "options": [{"value": v} for v in values]}
+    session = {"sessionId": "s", "configOptions": [opt("model", "model", "gpt-5"),
+                                                   opt("mode", "mode", "read-only", "agent", "agent-full-access")]}
+    assert sandbox.session_settings("codex-acp", session, "gpt-5", fenced=False)[-1][1]["value"] == "agent"
+    assert sandbox.session_settings("codex-acp", session, "gpt-5")[-1][1]["value"] == "agent-full-access"
+
+
+@pytest.fixture
+def bubblewrapped(run, tmp_path):
+    """Run a shell command under the generated bwrap layers; skip where bubblewrap doesn't work."""
+    if sandbox.backend() != "bubblewrap":
+        pytest.skip("no working bubblewrap here")
+    project = tmp_path / "project"
+    (project / ".git").mkdir(parents=True)
+    roots = sandbox.write_roots(run, "me", ["notes", "project"], project)
+    args = sandbox.bwrap_args(roots, sandbox.home(run, "me"), hide=[run.resolve()],
+                              readable=[(run / "shared" / "other").resolve()])
+    (run / "shared" / "other" / "seen").write_text("x")
+    (run / "secret").write_text("x")
+
+    def go(script):
+        return subprocess.run([*sandbox.BWRAP, *args, "--", "/bin/sh", "-c", script], capture_output=True).returncode
+    return go, run, project
+
+
+def test_real_bubblewrap(bubblewrapped, tmp_path):
+    go, run, project = bubblewrapped
+    assert go(f"echo x > {run}/agents/me/file") == 0
+    assert go(f"echo x > {run}/shared/notes/file") == 0
+    assert go(f"echo x > {project}/file") == 0
+    assert go(f"echo x > {run}/homes/me/file") == 0
+    assert go("echo x > /dev/null") == 0
+    assert go(f"echo x > {run}/shared/other/file") != 0  # readable, not writable
+    assert go(f"cat {run}/shared/other/seen") == 0
+    assert go(f"cat {run}/secret") != 0  # the rest of the run is hidden
+    assert go(f"echo x > {tmp_path}/outside") != 0
+    assert go(f"echo x > {project}/.git/HEAD") != 0
+    assert (project / "file").exists() and not (tmp_path / "outside").exists()
 
 
 def test_a_run_frozen_before_adapters_were_recorded_falls_back_to_the_command():

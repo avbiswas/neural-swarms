@@ -30,7 +30,6 @@ Also usable from Python:  from neural_swarms.swarm import launch;  run_id = laun
 
 import argparse
 import asyncio
-import fcntl
 import json
 import os
 import re
@@ -52,12 +51,35 @@ from .config import PROJECT, Caps, grants, load, starters, total_budget
 from .home import HEARTBEAT, HOME, LOCK, LOG, REQUESTS, RUNS
 from .permissions import respond
 from .sandbox import ACP, SANDBOXED, adapter_env, auth_method, home as adapter_home, session_settings, write_roots
+from .sandbox import backend as sandbox_backend
+from .sandbox import codex_sandbox_args
 from .sandbox import usage as adapter_usage
 from .sandbox import adapter as adapter_of
 from .sandbox import wrap as sandbox_wrap
 from .validate import validate
 
 HERE = Path(__file__).resolve().parent  # where this package is installed
+WINDOWS = sys.platform == "win32"
+# A process that outlives whoever started it, and that a ctrl-c there doesn't reach: its own
+# session on Unix; on Windows its own process group, with no console.
+DETACHED = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+             | subprocess.CREATE_NO_WINDOW} if WINDOWS else {"start_new_session": True})
+
+
+def lock_or_leave(file):
+    """Take an exclusive lock on an open file without waiting. False if someone else holds it."""
+    try:
+        if WINDOWS:
+            import msvcrt
+
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:  # BlockingIOError on Unix, PermissionError on Windows
+        return False
+    return True
 
 
 # ---------------------------------------------------------------- the log
@@ -145,6 +167,7 @@ def launch(path, caps=None, text=None, project=None):
         spec["cwd"] = str(project) if PROJECT in can[agent.id]["write"] else None
         (run / "agents" / agent.id).mkdir(parents=True)
         spec["adapter"] = adapter_of(agent.command)  # what it is, before setup wraps the command
+        spec["sandbox"] = sandbox_backend() if spec["adapter"] in SANDBOXED else None  # what fences it, if anything
         spec["command"] = setup(run, agent.id, agent.command, can[agent.id], config.swarm.private,
                                 project=spec["cwd"])
     (run / "swarm.json").write_text(json.dumps(frozen, indent=2))
@@ -182,7 +205,8 @@ def setup(run, me, command, can, private=False, project=None):
     is inside the run too: no skills, settings or sessions of yours leak in. (Keys come
     in through the environment - see agent_env - and are never written here.)
 
-    Claude Code and Codex have no sandbox of their own: they run under sandbox-exec, with a home
+    Claude Code and Codex have no sandbox of their own: they run under the OS sandbox there is
+    (sandbox-exec on macOS, bubblewrap on Linux; none on Windows, see sandbox.py), with a home
     inside the run (see sandbox.py). Their `network` grant is a tool policy, not a kernel one."""
     command = [shutil.which(command[0]) or command[0], *command[1:]]  # the installed program, found now
     write, network = can["write"], can.get("network", True)
@@ -333,7 +357,7 @@ def ensure_supervisor(wait=10):
     HOME.mkdir(parents=True, exist_ok=True)
     with open(LOG, "a") as out:
         subprocess.Popen([sys.executable, "-m", "neural_swarms.swarm", "up"], stdout=out, stderr=out,
-                         stdin=subprocess.DEVNULL, start_new_session=True)  # outlives us; ctrl-c here won't stop it
+                         stdin=subprocess.DEVNULL, **DETACHED)  # outlives us; ctrl-c here won't stop it
     deadline = time.time() + wait
     while time.time() < deadline:
         if supervisor():
@@ -352,9 +376,7 @@ def up(port=8642):
 
     REQUESTS.mkdir(parents=True, exist_ok=True)
     lock = open(LOCK, "w")  # noqa: SIM115 - held for as long as we run
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    if not lock_or_leave(lock):
         print("a supervisor is already running", flush=True)
         return
     try:
@@ -363,6 +385,11 @@ def up(port=8642):
         url = None
         print(f"no web view ({busy}); runs still start", flush=True)
     print(f"supervisor up · {url or 'no web view'} · watching {REQUESTS}/ · ctrl-c to quit", flush=True)
+    if not sandbox_backend():
+        from .sandbox import warning
+
+        if warning():
+            print(f"note: {warning()}", flush=True)
     for request in REQUESTS.glob("*.claimed"):  # claimed by a supervisor that died before starting it
         if not (RUNS / request.stem / "harness.pid").exists():
             request.rename(request.with_suffix(".json"))
@@ -388,7 +415,7 @@ def supervise(url, running):
             running[run_id] = subprocess.Popen(
                 [sys.executable, "-m", "neural_swarms.swarm", "run", run_id],
                 stdout=out, stderr=out, stdin=subprocess.DEVNULL,
-                start_new_session=True,  # its own process group: ctrl-c here doesn't kill it
+                **DETACHED,  # its own process group: ctrl-c here doesn't kill it
             )
             claimed.unlink()
             print(f"▶ started {run_id}" + (f"    {url}/#/run/{run_id}" if url else ""), flush=True)
@@ -452,9 +479,20 @@ def agent_env(keys=False):
                 from_file[key.strip()] = value.strip()
     env = {**from_file, **{k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT")}}
     env["PYTHONDONTWRITEBYTECODE"] = "1"  # no __pycache__ litter in the user's project
-    ours = sys.prefix  # the environment the harness itself runs in
-    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if not p.startswith(ours))
+    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if not ours(p))
     return env
+
+
+def ours(folder):
+    """Is this PATH entry the harness's own virtualenv's scripts? Only a virtualenv's: a system
+    Python's prefix is /usr or /usr/local (Docker images), and their bin is everyone's."""
+    if sys.prefix == sys.base_prefix or not folder:
+        return False
+    scripts = Path(sys.prefix) / ("Scripts" if WINDOWS else "bin")
+    try:
+        return Path(folder).resolve() == scripts.resolve()
+    except OSError:
+        return False
 
 
 class Agent:
@@ -507,7 +545,7 @@ class Agent:
     async def open(self):
         command = [arg.replace("{model}", self.spec["model"]) for arg in self.spec["command"]]
         kind = self.spec.get("adapter") or adapter_of(self.spec["command"])  # recorded at setup (command[0] may be
-        # sandbox-exec by now); a run frozen before that was recorded has only neural-code's plain command
+        # the sandbox by now); a run frozen before that was recorded has only neural-code's plain command
         self.kind, self.counted = kind, 0.0
         if kind in ACP:  # its own home in the run; the model is chosen after session/new
             env = adapter_env(agent_env(), adapter_home(self.run, self.id), kind)
@@ -540,8 +578,13 @@ class Agent:
         session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": servers})
         self.session = session["sessionId"]
         if kind in ACP:  # never run some other model than the one asked for
-            for method, params in session_settings(kind, session, self.spec["model"], self.spec.get("effort")):
+            for method, params in session_settings(kind, session, self.spec["model"], self.spec.get("effort"),
+                                                   fenced=self.fenced()):
                 await self.request(method, params)
+
+    def fenced(self):
+        """Is an OS sandbox of ours around it? A run frozen before this was recorded was sandboxed."""
+        return "sandbox" not in self.spec or bool(self.spec["sandbox"])
 
     async def prompt(self, text):
         result = await self.request("session/prompt", {
@@ -697,9 +740,11 @@ class ClaudeAgent(Agent):
         if self.spec.get("effort"):
             args += ["--effort", self.spec["effort"]]
         # Your subscription, not an API key: claude -p would always prefer a key it finds. And
-        # nothing of a Claude Code session the supervisor was started from.
+        # nothing of a Claude Code session the supervisor was started from, except a subscription
+        # token from `claude setup-token`: that is how a headless machine (a container) logs in.
         env = {k: v for k, v in agent_env().items()
-               if k not in ("CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") and not k.startswith("CLAUDE_CODE_")}
+               if k not in ("CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+               and (not k.startswith("CLAUDE_CODE_") or k == "CLAUDE_CODE_OAUTH_TOKEN")}
         env |= adapter_env({}, adapter_home(self.run, self.id), "claude")
         self.proc = await asyncio.create_subprocess_exec(
             *self.spec["command"], *args, cwd=self.cwd, env=env,
@@ -793,7 +838,7 @@ class CodexAgent(ClaudeAgent):
     """The `codex` CLI itself, on your own ChatGPT login: one `codex exec --json` per turn.
 
     The first turn starts a thread, later ones `exec resume` it. Codex's own sandbox can't nest
-    inside ours, so it runs with none and never asks (our sandbox-exec is the fence: it writes
+    inside ours, so it runs with none and never asks (our OS sandbox is the fence: it writes
     only its grants and ~/.codex). Your Codex config is ignored, so none of your MCP servers or
     hooks come along: only the swarm's mailbox. Usage arrives at the end of each turn; on a
     subscription it costs no money."""
@@ -808,8 +853,12 @@ class CodexAgent(ClaudeAgent):
                              "-c", f"mcp_servers.{name}.default_tools_approval_mode=\"approve\""]
 
     async def prompt(self, text):
+        # Inside our sandbox Codex runs with none of its own (they can't nest); with no sandbox of
+        # ours, its own is the fence, widened to the folders the agent may write.
+        fence = (["-s", "danger-full-access"] if self.fenced() else
+                 codex_sandbox_args(write_roots(self.run, self.id, self.grants.get("write", []), self.spec.get("cwd"))))
         args = ["exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-m", self.spec["model"],
-                "-s", "danger-full-access", "-c", "approval_policy=\"never\"", *self.mailbox]
+                *fence, "-c", "approval_policy=\"never\"", *self.mailbox]
         if self.spec.get("effort"):
             args += ["-c", f"model_reasoning_effort=\"{self.spec['effort']}\""]
         args += ["resume", self.session, text] if self.session else [text]
@@ -1104,6 +1153,7 @@ class PostOffice:
         team = [*self.agents, name]
         spec = {**template, "id": name, "parent": parent.id, "template": template["id"],
                 "adapter": adapter_of(template["command"]),
+                "sandbox": sandbox_backend() if adapter_of(template["command"]) in SANDBOXED else None,
                 "command": setup(self.folder, name, template["command"], can, self.private,
                                  project=self.project),
                 "prompt": template["prompt"].rstrip() + "\n\n" + where_things_are(
@@ -1515,12 +1565,20 @@ async def run_swarm(run_id):
     (run / "harness.pid").write_text(str(os.getpid()))
     log(db, None, "run_start", name=swarm["name"], goal=swarm["goal"],
         agents=[a["id"] for a in swarm["agents"]])
+    bare = [a["id"] for a in swarm["agents"] if a.get("adapter") in SANDBOXED and "sandbox" in a and not a["sandbox"]]
+    if bare:  # Claude Code or Codex agents with no OS sandbox around them (Windows, or Linux without bwrap)
+        from .sandbox import warning
+
+        log(db, None, "no_sandbox", agents=bare, reason=warning())
 
     price_list = prices({a["model"] for a in swarm["agents"] if a.get("adapter") not in SANDBOXED})
     log(db, None, "prices", models=price_list)
     office = PostOffice(run, swarm, db, price_list)
     main = asyncio.create_task(office.run())
-    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main.cancel)
+    try:  # `neural-swarm stop`. Windows has no signal handlers in asyncio: there, stop ends the process outright
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main.cancel)
+    except (NotImplementedError, AttributeError):
+        pass
     stopped = False
     try:
         await main
@@ -1755,13 +1813,26 @@ def init():
         elif target.is_symlink():
             target.unlink()  # a link to another copy of ours
         skills.mkdir(parents=True, exist_ok=True)
-        target.symlink_to(skill)  # a link, not a copy: it stays the installed version's skill
-        print(f"✓ skill installed: {target} -> {skill}")
+        try:
+            target.symlink_to(skill, target_is_directory=True)  # a link, not a copy: it stays the installed version's skill
+            print(f"✓ skill installed: {target} -> {skill}")
+        except OSError:  # Windows without developer mode can't make links: a copy, renewed by every init
+            shutil.copytree(skill, target)
+            print(f"✓ skill installed (a copy; run `neural-swarm init` again after upgrading): {target}")
     print("\nproviders (set one up with `neural-swarm providers`):")
     providers.show()
     print()
     print(f"✓ runs will live in {HOME}")
     print("Now open Claude Code (or neural-code) in a project and ask it to use a swarm.")
+
+
+def unfenced(run_id):
+    """Say so on stderr when the run's Claude Code or Codex agents have no OS sandbox around them."""
+    from .sandbox import warning
+
+    agents = json.loads((RUNS / run_id / "swarm.json").read_text())["agents"]
+    if any(a.get("adapter") in SANDBOXED and not a.get("sandbox") for a in agents) and warning():
+        print(f"note: {warning()}", file=sys.stderr)
 
 
 def down():
@@ -1840,6 +1911,7 @@ def main():
         except PermissionError as walled:
             sys.exit(f"not launched: can't write {walled.filename} (sandboxed?). Run the same command in a terminal.")
         print(run_id)
+        unfenced(run_id)
         url = supervisor_url()
         if url:
             print(f"follow it: {url}/#/run/{run_id}", file=sys.stderr)
