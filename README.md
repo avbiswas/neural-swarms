@@ -30,9 +30,24 @@ A swarm is one YAML file. It says who the agents are, what each one is told, who
 - **Runs the agents.** The ones in `start` begin right away. The others sleep, at no cost, until their first message.
 - **Delivers messages.** Agents talk with one tool, `send_message`. To wait for a reply, an agent ends its turn, and the message wakes it up in the same conversation. The run ends when nobody is working and no mail is left.
 - **Enforces the rules.** Messaging rights, folder access and token budgets are checked by the harness, not just asked for in a prompt.
-- **Records everything.** Each run gets an ID and its own folder in `~/.neural-swarms/runs/<id>/`, with every event in a SQLite file. The web view shows transcripts, messages, files and a timeline you can replay.
+- **Records everything.** Each run gets an ID and its own folder in `~/.neural-swarms/runs/<id>/`, with every event in a SQLite file. You can watch it all in the [web dashboard](#web-dashboard).
 
 So you can read a swarm before you run it, and launch the same file again with a different model or budget.
+
+## Web dashboard
+
+![The dashboard's timeline for four agents writing a murder mystery together: lines show messages between them, and the shaded blocks show when each one was asleep](docs/dashboard.png)
+
+*Four agents writing a murder mystery. Each line is a message, and each agent sleeps until one wakes it. The "asleep" labels and model logos were added for the video.*
+
+Launching a swarm also starts a dashboard at http://localhost:8642, and `launch` prints a link straight to your run. It updates live while the agents work, and past runs stay there to look through.
+
+- **Overview:** the goal, and a card for each agent with its state, tokens used against its budget, tool calls, files and latest words.
+- **Timeline:** what every agent was doing and when. It shows tool calls, messages between agents, who was asleep and how fast each one spent its tokens. Hover to see any moment, click to open it in that agent's transcript, or press **replay** to watch the run again.
+- **Transcripts:** everything an agent was told, said and ran, including its messages and any request that was refused. Press `1` to `9` to jump to an agent, and `Esc` to go back to the overview.
+- **Files:** what the agents write, as they write it.
+
+The dashboard only reads runs, so nothing you click changes one. `neural-swarm up` starts it without launching anything (`--port` picks another port), and `neural-swarm down` stops it.
 
 ## Writing the YAML
 
