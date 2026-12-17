@@ -38,6 +38,10 @@ launch it; the harness runs it.
    ...the yaml...
    EOF
    ```
+   If it also prints a note that starts `no OS sandbox`, the Claude Code and Codex agents would
+   run unsandboxed. Install the sandbox first as the page in the note says (on Linux: bubblewrap,
+   which you can install without root), then validate again. If you can't install it, tell the user
+   before launching.
 5. **Show the user** a short table (id, role in a few words, starts at t=0?,
    may message, budget), the swarm's total budget, and the shape you picked
    (lead and workers / pipeline / peers).

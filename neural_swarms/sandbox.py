@@ -123,6 +123,8 @@ def profile(roots, home_dir, hide=(), readable=(), also=(), files=None):
 """
 
 
+DOC = "https://github.com/avbiswas/neural-swarms/blob/main/docs/sandbox.md"  # how to install a sandbox, on every OS
+
 # The bwrap command line, minus the layers: all of / read-only, then the layers on top. /dev and
 # /proc are the host's, bound, not fresh mounts: a new /proc needs its own PID namespace, which
 # Docker refuses even unconfined. The network stays: the agents must reach their model.
@@ -202,7 +204,8 @@ def check_platform():
     """None if Claude Code and Codex agents may run here, else why not. Without an OS sandbox they
     still may, unless NEURAL_SWARMS_SANDBOX=required: then see warning()."""
     if mode() == "required" and not backend():
-        return f"Claude Code and Codex agents need an OS sandbox (NEURAL_SWARMS_SANDBOX=required), and {missing()}"
+        return (f"Claude Code and Codex agents need an OS sandbox (NEURAL_SWARMS_SANDBOX=required), and {missing()}. "
+                f"To install one: {DOC}")
     return None
 
 
@@ -214,7 +217,7 @@ def warning():
                                      "only the harness's permission check limits what they write")
     return (f"no OS sandbox for Claude Code and Codex agents: {why}. They still run; the harness's permission "
             "check (and Codex's own sandbox) limit what they write, but a shell command could reach past them. "
-            "NEURAL_SWARMS_SANDBOX=required refuses to run them like this")
+            f"To install one (also without root): {DOC}")
 
 
 def environment(home_dir, name):
