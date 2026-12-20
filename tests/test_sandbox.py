@@ -629,7 +629,7 @@ def commands(value):
 
 
 def test_default_and_overridden_commands():
-    assert commands(None) == ["neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex"]
+    assert commands(None) == ["neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex", "agy"]
     assert commands(" neuralcode , codex-acp,,") == ["neuralcode", "codex-acp"]
     assert commands("neuralcode") == ["neuralcode"]
 
@@ -796,3 +796,25 @@ def test_a_broken_environment_fails_the_run_and_says_why(home, tmp_path):
     code, info = swarm.wait(run_id, 0)
     assert code == 1
     assert "the `game` environment didn't start: ImportError: no mcp.py here" in swarm.show(info)
+
+
+def test_agy_sandbox_and_session_settings(run, on_mac):
+    assert sandbox.adapter(["agy", "acp"]) == "agy"
+    argv = sandbox.wrap(["agy", "acp"], "agy", run, "me", ["notes"])
+    assert argv[:2] == ["sandbox-exec", "-p"] and argv[3:] == ["agy", "acp"]
+    assert str(Path.home() / ".gemini") in writable(argv[2])
+    env = sandbox.environment(sandbox.home(run, "me"), "agy")
+    assert "HOME" not in env and env["TMPDIR"].endswith("/homes/me/tmp")
+    session = {
+        "sessionId": "s1",
+        "configOptions": [
+            {"id": "model", "category": "model", "options": [{"value": "gemini-4-hydrogen"}]},
+            {"id": "thought_level", "category": "thought_level", "options": [{"value": "low"}, {"value": "high"}]},
+            {"id": "mode", "category": "mode", "options": [{"value": "default"}, {"value": "auto"}]},
+        ],
+    }
+    assert sandbox.session_settings("agy", session, "gemini-4-hydrogen", "low") == [
+        ("session/set_config_option", {"sessionId": "s1", "configId": "model", "value": "gemini-4-hydrogen"}),
+        ("session/set_config_option", {"sessionId": "s1", "configId": "thought_level", "value": "low"}),
+        ("session/set_config_option", {"sessionId": "s1", "configId": "mode", "value": "default"}),
+    ]

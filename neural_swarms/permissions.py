@@ -15,10 +15,10 @@ import re
 import shlex
 from pathlib import Path
 
-PATH_FIELDS = ("path", "file_path", "filePath", "filename", "notebook_path", "notebookPath", "source", "destination",
+PATH_FIELDS = ("path", "Path", "file_path", "filePath", "filename", "notebook_path", "notebookPath", "source", "destination",
                "source_path", "destination_path", "src", "dst", "dest", "old_path", "new_path", "oldPath", "newPath",
                "from_path", "to_path")
-COMMAND_FIELDS = ("command", "cmd", "script", "shell_command")
+COMMAND_FIELDS = ("command", "cmd", "script", "shell_command", "CommandLine")
 EDITS = ("edit", "delete", "move")
 CONTENT_FIELDS = ("content", "new_string", "old_string", "new_source", "edits", "changes", "patch")
 
@@ -53,6 +53,13 @@ def decide(params, cwd, roots, network, world=None):
     roots: the folders the agent may write. network: whether its grant has network.
     world: the swarm's environment, if it has one: its tools are there to be used."""
     call = params.get("toolCall", params)
+    if call.get("name") == "call_mcp_tool" and isinstance(call.get("rawInput"), dict):
+        server, tool = call["rawInput"].get("ServerName"), call["rawInput"].get("ToolName")
+        if server == "swarm" and tool in ("send_message", "spawn_agent"):
+            return True, "the swarm's own tool; the mailbox enforces who may send and spawn"
+        if world and server == world:
+            return True, f"a tool of the {world} environment; its server enforces its rules"
+        return False, f"unrecognised MCP tool ({server!r}/{tool!r}): refused"
     kind = kind_of(call)
     title = str(call.get("title") or "")
     if kind in (None, "other") and SWARM_TOOL.match(title.strip().strip("`").strip()):

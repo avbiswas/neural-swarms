@@ -24,8 +24,8 @@ from pathlib import Path
 
 from .config import PROJECT
 
-ADAPTERS = ("neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex")
-SANDBOXED = ("claude-agent-acp", "codex-acp", "claude", "codex")  # the ones this module wraps
+ADAPTERS = ("neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex", "agy")
+SANDBOXED = ("claude-agent-acp", "codex-acp", "claude", "codex", "agy")  # the ones this module wraps
 ACP = ("claude-agent-acp", "codex-acp")  # the ACP adapters: a home of their own in the run
 
 # The `claude` CLI runs on your own login, so it writes where your Claude Code does: its folder,
@@ -35,6 +35,8 @@ CLAUDE_CACHE = (Path.home() / "Library" / "Caches" if sys.platform == "darwin"
 CLAUDE_PATHS = [Path.home() / ".claude", CLAUDE_CACHE]
 # The `codex` CLI, the same way: on your own ChatGPT login, so it writes where your Codex does.
 CODEX_PATHS = [Path.home() / ".codex"]
+# `agy acp` runs on your own Google login, so it reads and writes ~/.gemini.
+AGY_PATHS = [Path.home() / ".gemini"]
 CLAUDE_FILES = "^" + str(Path.home() / ".claude.json").replace(".", r"\.") + r"(\..*)?$"  # seatbelt: a regex
 CLAUDE_FILE = Path.home() / ".claude.json"  # bubblewrap binds files, not patterns: the file itself
 
@@ -224,7 +226,7 @@ def environment(home_dir, name):
     """What the adapter sees instead of your home: everything it writes lands in the run.
     Keys are not here; they come from the environment the supervisor already has.
     The `claude` CLI keeps your home (your login is there) and only gets its scratch moved."""
-    if name == "codex":
+    if name in ("codex", "agy"):
         return {"TMPDIR": str(home_dir / "tmp")}
     if name == "claude":
         return {"TMPDIR": str(home_dir / "tmp"), "CLAUDE_CODE_TMPDIR": str(home_dir / "tmp"),
@@ -292,7 +294,7 @@ def wrap(command, name, run, agent_id, write, project=None, hide=(), readable=()
         # widened to the agent's write roots. The key it logs in with stays in memory, not in an
         # auth.json in the run.
         (Path(env["CODEX_HOME"]) / "config.toml").write_text(codex_config(roots, fenced=bool(kind)))
-    also = {"claude": CLAUDE_PATHS, "codex": CODEX_PATHS}.get(name, ())
+    also = {"claude": CLAUDE_PATHS, "codex": CODEX_PATHS, "agy": AGY_PATHS}.get(name, ())
     if kind == "seatbelt":
         files = CLAUDE_FILES if name == "claude" else None
         return ["sandbox-exec", "-p", profile(roots, home_dir, hide, readable, also, files), *command]
@@ -325,7 +327,7 @@ def session_settings(name, session, model, effort=None, fenced=True):
     doesn't offer is an error here, not a silent default."""
     options = {o.get("category"): o for o in session.get("configOptions") or []}
     wanted = [("model", model, "model")] + ([("thought_level", effort, "effort")] if effort else [])
-    if name == "claude-agent-acp":
+    if name in ("claude-agent-acp", "agy"):
         wanted.append(("mode", "default", "permission mode"))
     if name == "codex-acp":
         wanted.append(("mode", "agent-full-access" if fenced else "agent", "mode"))

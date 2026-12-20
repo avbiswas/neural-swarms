@@ -285,7 +285,7 @@ def where_things_are(run, me, team, shared, can, start, templates, parent=None, 
                   f"({', '.join(f'`{o}`' for o in asleep)}) start the first time someone messages them."]
     may = can["send"]
     lines += ["", "## Talking to teammates", "",
-              "Use the send_message tool. To wait for a teammate, END YOUR TURN: you'll be woken when a",
+              "Use the `swarm` MCP server's `send_message` tool (with `to` and `text`). To wait for a teammate, END YOUR TURN: you'll be woken when a",
               "message arrives, in this same conversation. Don't poll, sleep or keep checking folders.",
               "When you need an answer, send with expect_reply=true. When you answer a message, set",
               "in_reply_to to its number. Say what you decided, why, and which file to read."]
@@ -531,6 +531,8 @@ class Agent:
         self.budget = spec.get("budget_tokens") or 0
         self.price = None  # $ per token, if known
         self.usage = {}
+        self._prior_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+        self._turn_usage = None
         self.cost = 0.0
         self.warned = self.exhausted = False
         self.cut = ""  # why it was stopped for budget: its own, or the swarm's
@@ -547,7 +549,7 @@ class Agent:
         kind = self.spec.get("adapter") or adapter_of(self.spec["command"])  # recorded at setup (command[0] may be
         # the sandbox by now); a run frozen before that was recorded has only neural-code's plain command
         self.kind, self.counted = kind, 0.0
-        if kind in ACP:  # its own home in the run; the model is chosen after session/new
+        if kind in (*ACP, "agy"):  # its own home (or TMPDIR) in the run; the model is chosen after session/new
             env = adapter_env(agent_env(), adapter_home(self.run, self.id), kind)
         else:
             env = {**agent_env(keys=kind == "neuralcode"), "MODEL": self.spec["model"]}
@@ -577,7 +579,7 @@ class Agent:
                                if self.world else [])
         session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": servers})
         self.session = session["sessionId"]
-        if kind in ACP:  # never run some other model than the one asked for
+        if kind in (*ACP, "agy"):  # never run some other model than the one asked for
             for method, params in session_settings(kind, session, self.spec["model"], self.spec.get("effort"),
                                                    fenced=self.fenced()):
                 await self.request(method, params)
@@ -587,11 +589,34 @@ class Agent:
         return "sandbox" not in self.spec or bool(self.spec["sandbox"])
 
     async def prompt(self, text):
+        self._turn_usage = None
         result = await self.request("session/prompt", {
             "sessionId": self.session, "prompt": [{"type": "text", "text": text}]})
         self.flush()
+        if isinstance(result, dict) and result.get("usage") and self._turn_usage is None:
+            self._record_turn_usage(result["usage"], used=None)
+        if self._turn_usage:
+            for key in self._prior_usage:
+                self._prior_usage[key] += self._turn_usage[key]
+            self._turn_usage = None
         self.count_tokens(every=0)  # the turn's last call is in the logs now
         return result
+
+    def _record_turn_usage(self, turn_usage, used):
+        """Record per-turn usage (such as agy's turnUsage), summing over completed turns."""
+        cached = turn_usage.get("cachedReadTokens") or 0
+        turn = {
+            "prompt_tokens": (turn_usage.get("inputTokens") or 0) + cached + (turn_usage.get("cachedWriteTokens") or 0),
+            "completion_tokens": turn_usage.get("outputTokens") or 0,
+            "cached_tokens": cached,
+        }
+        self._turn_usage = turn
+        session = {key: self._prior_usage[key] + turn[key] for key in self._prior_usage}
+        self.tokens = session["prompt_tokens"] + session["completion_tokens"]
+        self.usage = session
+        self.cost = cost(session, self.price) if self.price else self.cost
+        log(self.db, self.id, "usage", used=used, session=session, cost=round(self.cost, 6))
+        self.on_tokens()
 
     def count_tokens(self, every=2.0):
         """Claude Code and Codex don't report usage over ACP: read it from the logs in their home,
@@ -677,11 +702,15 @@ class Agent:
         if kind in ("tool_call", "tool_call_update"):
             self.count_tokens()
         if kind == "usage_update":
-            meta = update.get("_meta", {}).get("neuralcode", {})
-            session = meta.get("session_usage") or {}
+            meta = update.get("_meta") or {}
+            agy_turn = (meta.get("antigravity") or {}).get("turnUsage")
+            if agy_turn:
+                self._record_turn_usage(agy_turn, used=update.get("used"))
+                return
+            session = (meta.get("neuralcode") or {}).get("session_usage") or {}
             self.tokens = (session.get("prompt_tokens") or 0) + (session.get("completion_tokens") or 0) or self.tokens
             self.usage, self.cost = session or self.usage, cost(session, self.price) if session else self.cost
-            log(self.db, self.id, "usage", used=update.get("used"), session=meta.get("session_usage"),
+            log(self.db, self.id, "usage", used=update.get("used"), session=session or None,
                 cost=round(self.cost, 6))
             self.on_tokens()
 

@@ -78,3 +78,13 @@ def test_failures_save_nothing(machine, monkeypatch, capsys):
         providers.main(["add", "claude", "codex-acp"], dict)
     out = capsys.readouterr().out
     assert "claude auth login" in out and "needs a key" in out and providers.read() == {}
+
+
+def test_agy_provider_setup(machine):
+    cfg = load("x.yaml", text="name: t\ngoal: g\nagents:\n"
+               "  - {id: a, command: [agy, acp], model: gemini-4-hydrogen, budget_tokens: 10, prompt: hi}\n"
+               "  - {id: b, command: [agy, acp], model: gemini-4-hydrogen, budget_tokens: 10, prompt: hi}\n")
+    assert providers.problems(cfg) == ["a, b: provider 'agy' isn't configured - run `neural-swarm providers add agy` in a terminal"]
+    providers.main(["add", "agy"], dict)
+    assert providers.read() == {"agy": {}}
+    assert providers.problems(cfg) == []

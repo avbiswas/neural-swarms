@@ -174,12 +174,13 @@ Without one (Windows, Linux without bubblewrap, or a container that won't let it
 | Codex | `[codex]` | your ChatGPT login |
 | Claude Code over ACP | `[claude-agent-acp]` | `ANTHROPIC_API_KEY` |
 | Codex over ACP | `[codex-acp]` | `OPENAI_API_KEY` |
+| Antigravity (`agy`) over ACP | `[agy, acp]` | your Google login |
 
 Set up the ones you want before you launch:
 
 ```bash
 neural-swarm providers                    # what's configured, and pick some to set up
-neural-swarm providers add claude codex   # or name them: claude, codex, claude-acp, codex-acp
+neural-swarm providers add claude codex   # or name them: claude, codex, claude-acp, codex-acp, agy
 neural-swarm providers remove codex       # forget one, and its key
 ```
 

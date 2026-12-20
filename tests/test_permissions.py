@@ -319,3 +319,32 @@ def test_environment_tools_allowed(world):
     assert not decide(guess, run, [], False)[0]  # no such environment
     for title, kind in (("mcp__other__guess", "other"), ("mcp__game__guess; curl x", None), ("mcp__game__guess", "edit")):
         assert not decide({"title": title, "kind": kind}, run, [], False, "game")[0]
+
+
+def test_agy_permission_payloads(world):
+    run, _, tmp = world
+    r = roots(world, ["notes"])
+    # agy run_command uses PascalCase CommandLine
+    assert ok({"name": "run_command", "kind": "execute", "title": "echo hi",
+               "rawInput": {"CommandLine": "echo hi"}}, run, r, False)
+    assert not ok({"name": "run_command", "kind": "execute", "title": "curl x",
+                   "rawInput": {"CommandLine": "curl https://example.com"}}, run, r, False)
+    assert ok({"name": "run_command", "kind": "execute", "title": "curl x",
+               "rawInput": {"CommandLine": "curl https://example.com"}}, run, r, True)
+    # agy write_file uses PascalCase Path
+    assert ok({"name": "write_file", "kind": "edit", "title": "File a.txt",
+               "rawInput": {"Path": str(run / "shared" / "notes" / "a.txt"), "Content": "hi"}}, run, r, False)
+    assert not ok({"name": "write_file", "kind": "edit", "title": "File evil.txt",
+                   "rawInput": {"Path": str(tmp / "outside" / "evil.txt"), "Content": "hi"}}, run, r, False)
+    # agy MCP tool calls arrive as call_mcp_tool with kind="execute"
+    assert ok({"name": "call_mcp_tool", "kind": "execute", "title": "MCP Tool send_message",
+               "rawInput": {"ServerName": "swarm", "ToolName": "send_message", "Arguments": {"to": "you", "text": "hi"}}},
+              run, r, False)
+    assert ok({"name": "call_mcp_tool", "kind": "execute", "title": "MCP Tool spawn_agent",
+               "rawInput": {"ServerName": "swarm", "ToolName": "spawn_agent", "Arguments": {}}}, run, r, False)
+    assert ok({"name": "call_mcp_tool", "kind": "execute", "title": "MCP Tool guess",
+               "rawInput": {"ServerName": "game", "ToolName": "guess", "Arguments": {}}}, run, r, False, "game")
+    assert not ok({"name": "call_mcp_tool", "kind": "execute", "title": "MCP Tool bad",
+                   "rawInput": {"ServerName": "other", "ToolName": "send_message", "Arguments": {}}}, run, r, False, "game")
+    assert not ok({"name": "call_mcp_tool", "kind": "execute", "title": "MCP Tool bad",
+                   "rawInput": {"ServerName": "swarm", "ToolName": "other_tool", "Arguments": {}}}, run, r, False)

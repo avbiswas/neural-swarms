@@ -42,6 +42,9 @@ PROVIDERS = {
                    "install": "npm install -g @agentclientprotocol/claude-agent-acp"},
     "codex-acp": {"program": "codex-acp", "command": "[codex-acp]", "keys": {"OPENAI_API_KEY": None},
                   "install": "npm install -g @agentclientprotocol/codex-acp"},
+    "agy": {"program": "agy", "command": "[agy, acp]",
+            "status": ["agy", "login", "--status"], "login": ["agy", "login"],
+            "install": "https://antigravity.google"},
 }
 BY_PROGRAM = {p["program"]: name for name, p in PROVIDERS.items()}
 
