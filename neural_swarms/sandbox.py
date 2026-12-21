@@ -103,6 +103,7 @@ def layers(roots, home_dir, hide=(), readable=(), also=()):
 def profile(roots, home_dir, hide=(), readable=(), also=(), files=None):
     """Deny by default; read anything but the hidden places (the run, minus what the agent may
     read there); write only the roots, the agent's home and the null devices.
+    Terminals can be opened and set up (ioctl): `agy` runs every shell command in one.
     `.git` under a root stays read-only, as in neural-code. also, files: more folders, and a regex
     of files, it may write (the `claude` CLI's own: CLAUDE_PATHS, CLAUDE_FILES)."""
     git = " ".join(f"(subpath {quote(p / '.git')})" for p in roots)
@@ -119,6 +120,7 @@ def profile(roots, home_dir, hide=(), readable=(), also=(), files=None):
 (allow process-info* (target same-sandbox))
 {NETWORK_SERVICES}
 (allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))
+(allow file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))
 {layers(roots, home_dir, hide, readable, also)}
 {f'(allow file-write* (regex #"{files}"))' if files else ""}
 (deny file-write* {git})

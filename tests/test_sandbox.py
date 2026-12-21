@@ -676,6 +676,11 @@ def test_real_sandbox_allows_roots_and_denies_the_rest(sandboxed, tmp_path):
     assert go(f"cat {run}/agents/me/file > /dev/null") == 0  # reads are open
 
 
+def test_real_sandbox_lets_a_command_run_in_a_terminal(sandboxed):
+    go, _, _ = sandboxed  # agy runs every shell command in a new one: "failed to create PTY" without the ioctl rule
+    assert go(f"{sys.executable} -c 'import pty; pty.openpty()'") == 0
+
+
 def test_real_sandbox_keeps_git_read_only(run, tmp_path):
     if sandbox.backend() != "seatbelt":
         pytest.skip("not macOS")
