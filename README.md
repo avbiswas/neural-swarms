@@ -46,6 +46,7 @@ Launching a swarm also starts a dashboard at http://localhost:8642, and `launch`
 
 - **Overview:** the goal, and a card for each agent with its state, tokens used against its budget, tool calls, files and latest words.
 - **Timeline:** what every agent was doing and when. It shows tool calls, messages between agents, who was asleep and how fast each one spent its tokens. Hover to see any moment, click to open it in that agent's transcript, or press **replay** to watch the run again.
+- **Feed:** every agent's messages and text in one timestamped stream, as they arrive. Turn on **activity** to see tool calls, waking and sleeping too. Press `f` to open it.
 - **Transcripts:** everything an agent was told, said and ran, including its messages and any request that was refused. Press `1` to `9` to jump to an agent, and `Esc` to go back to the overview.
 - **Files:** what the agents write, as they write it.
 

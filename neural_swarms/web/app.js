@@ -2,6 +2,7 @@
 //
 //   #/                              every run
 //   #/run/<id>                      overview: goal, timeline, agents, outputs
+//   #/run/<id>/feed                 every agent's messages and text in one stream
 //   #/run/<id>/agent/<name>         one agent's transcript
 //   #/run/<id>/file/<path>          one file, reloaded as it changes
 
@@ -156,6 +157,7 @@ function onEvent(e) {
     case "message_rejected": a.rejects.push({ ts: e.ts, why: e.reason || "refused" }); a.acts.push({ ts: e.ts, id: e.id, label: `✗ not allowed → ${e.to}` }); break;
   }
   if (S.view?.kind === "agent" && S.view.name === a.name) appendEvent(S.view.ctx, e);
+  if (S.view?.kind === "feed") queueFeed(S.view.ctx, e);
   touch();
 }
 
@@ -177,6 +179,7 @@ async function route() {
   const rest = parts.slice(2);
   if (rest[0] === "agent" && rest[1]) showAgent(decodeURIComponent(rest[1]), Number(new URLSearchParams(query).get("at")) || null);
   else if (rest[0] === "file" && rest[1]) showFile(decodeURIComponent(rest.slice(1).join("/")));
+  else if (rest[0] === "feed") showFeed();
   else showOverview();
 }
 window.addEventListener("hashchange", route);
@@ -186,6 +189,7 @@ function go(path) { location.hash = `#/run/${enc(S.runId)}${path}`; }
 document.addEventListener("keydown", (ev) => {
   if (!S.runId || ev.metaKey || ev.ctrlKey || ev.altKey) return;
   if (ev.key === "Escape") go("");
+  if (ev.key === "f") go("/feed");
   const n = Number(ev.key);
   if (n >= 1 && n <= 9 && S.order[n - 1]) go(`/agent/${enc(S.order[n - 1])}`);
 });
@@ -224,6 +228,7 @@ async function openRun(runId) {
   $("home").hidden = true; $("run").hidden = false;
   $("rail-agents").innerHTML = ""; $("rail-files").innerHTML = "";
   $("overview-link").onclick = () => go("");
+  $("feed-link").onclick = () => go("/feed");
   try { S.swarm = await (await fetch(`/api/runs/${enc(runId)}/file?path=swarm.json`)).json(); } catch { S.swarm = null; }
   (S.swarm?.agents || []).forEach((a) => agentFor(a.id));
   S.source = new EventSource(`/api/runs/${enc(runId)}/events`);
@@ -246,6 +251,7 @@ function drawVitals() {
   const secs = S.start ? (S.end || Date.now() / 1000) - S.start : 0;
   const state = runState();
   $("crumbs").innerHTML = `<a href="#/">runs</a><span class="sep">/</span><a class="here" href="#/run/${enc(S.runId)}">${esc(S.runId)}</a>` +
+    (S.view?.kind === "feed" ? `<span class="sep">/</span><span class="here">feed</span>` : "") +
     (S.view?.kind === "agent" ? `<span class="sep">/</span><span class="here">${esc(S.view.name)}</span>` : "") +
     (S.view?.kind === "file" ? `<span class="sep">/</span><span class="here">${esc(S.view.path)}</span>` : "");
   $("vitals").innerHTML = `<span class="state ${state}">${state}</span><span><b>${clock(secs)}</b></span>
@@ -266,6 +272,7 @@ function bar(used, budget, color, w) {
 
 function drawRail() {
   $("overview-link").classList.toggle("on", S.view?.kind === "overview");
+  $("feed-link").classList.toggle("on", S.view?.kind === "feed");
   $("rail-agents").innerHTML = S.order.map((n, i) => {
     const a = S.agents[n];
     const on = S.view?.kind === "agent" && S.view.name === n;
@@ -572,6 +579,106 @@ function drawOutputs() {
       <span class="p">${esc(shared ? f.path : inGroup(f.path))} <span class="m">· ${esc(owner || "?")}${shared ? " · shared" : ""}</span></span>
       <span class="m">${(f.size / 1024).toFixed(1)} KB</span><span class="m">${ago(f.mtime)}</span></a>`;
   }).join("")}</div>` : `<div class="empty">No files yet.</div>`;
+}
+
+// ------------------------------------------------------------------ feed
+//
+// Every agent in one stream, in the order things happened, newest at the bottom.
+
+const FEED_KINDS = [["message", "messages", "what agents send each other"], ["text", "agent text", "what each agent says as it works"],
+                    ["activity", "activity", "tool calls, permissions, waking, sleeping, finishing"]];
+const feedOff = new Set(["activity"]);  // kinds the user switched off; kept while moving between views
+const wall = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
+const atBottom = () => { const s = $("stage"); return s.scrollTop + s.clientHeight >= s.scrollHeight - 80; };
+const toBottom = () => $("stage").scrollTo({ top: $("stage").scrollHeight, behavior: "instant" });
+
+function showFeed() {
+  const ctx = { queue: S.order.flatMap((n) => S.agents[n].events).sort((p, q) => p.id - q.id), timer: null, open: {}, last: null, el: null };
+  S.view = { kind: "feed", ctx };
+  $("stage").innerHTML = `<div class="page feed-page">
+    <div class="feed-bar">${FEED_KINDS.map(([kind, label, title]) =>
+      `<button class="feed-toggle" data-k="${kind}" title="${title}" aria-pressed="${!feedOff.has(kind)}">${label}</button>`).join("")}</div>
+    <div class="feed" id="feed"></div>
+    <button class="follow" id="follow" hidden>follow live ↓</button></div>`;
+  ctx.el = $("feed");
+  const applyKinds = () => { for (const [kind] of FEED_KINDS) ctx.el.classList.toggle(`no-${kind}`, feedOff.has(kind)); };
+  for (const b of $("stage").querySelectorAll(".feed-toggle")) b.onclick = () => {
+    const stick = atBottom(), kind = b.dataset.k;
+    feedOff.has(kind) ? feedOff.delete(kind) : feedOff.add(kind);
+    b.setAttribute("aria-pressed", !feedOff.has(kind));
+    applyKinds();
+    if (stick) toBottom();
+  };
+  $("follow").onclick = toBottom;
+  applyKinds(); flushFeed(ctx); toBottom();
+  drawRail(); drawVitals();
+}
+
+// Events come in bursts (a whole run at once, on opening it): add them to the page in batches.
+function queueFeed(ctx, e) {
+  ctx.queue.push(e);
+  ctx.timer ??= setTimeout(() => {
+    ctx.timer = null;
+    if (S.view?.ctx !== ctx) return;  // the user moved to another view
+    const stick = atBottom(), added = flushFeed(ctx);
+    if (stick) toBottom();
+    else if (added) $("follow").hidden = false;
+  }, 100);
+}
+
+// Returns whether anything the user can see was added.
+function flushFeed(ctx) {
+  const rows = [];
+  let seen = false;
+  for (const e of ctx.queue) {
+    if (e.type === "text") {
+      // A reply arrives as one event per line. Its lines stay together in one row, even when
+      // other agents speak in between, unless it paused and the feed has moved on.
+      let row = ctx.open[e.agent];
+      if (row && row !== ctx.last && e.ts - row.ts > 2) row = ctx.open[e.agent] = null;
+      if (!e.text.trim()) { if (row) row.raw += "\n"; continue; }
+      if (!row) { row = ctx.open[e.agent] = ctx.last = { kind: "text", e, raw: "", el: null }; rows.push(row); }
+      row.raw += (row.raw ? "\n" : "") + e.text;
+      row.ts = e.ts;
+      if (row.el) row.el.querySelector(".md").innerHTML = markdown(row.raw);
+      seen ||= !feedOff.has("text");
+      continue;
+    }
+    const [kind, html] = feedRow(e) || [];
+    if (!kind) continue;
+    ctx.open[e.agent] = null;
+    rows.push(ctx.last = { kind, e, html, el: null });
+    seen ||= !feedOff.has(kind);
+  }
+  ctx.queue = [];
+  const from = ctx.el.children.length;
+  ctx.el.insertAdjacentHTML("beforeend", rows.map(({ kind, e, html, raw }) => {
+    const a = S.agents[e.agent];
+    return `<div class="fd ${kind}"><time title="${esc(new Date(e.ts * 1000).toLocaleString())}">${wall(e.ts)}<span>+${clock(Math.max(0, e.ts - (S.start ?? e.ts)))}</span></time>
+      <a class="fd-who" style="color:${a.color}" title="Open this moment in ${esc(e.agent)}'s transcript" href="#/run/${enc(S.runId)}/agent/${enc(e.agent)}?at=${e.id}">${esc(e.agent)}</a>
+      <div class="fd-body">${kind === "text" ? `<div class="md">${markdown(raw)}</div>` : html}</div></div>`;
+  }).join(""));
+  rows.forEach((row, i) => { row.el = ctx.el.children[from + i]; });
+  return seen;
+}
+
+// One event as [kind, html], or nothing if the feed doesn't show it.
+function feedRow(e) {
+  const to = (name) => `<b style="color:${S.agents[name]?.color || "var(--paper)"}">${esc(name ?? "?")}</b>`;
+  switch (e.type) {
+    case "message": return ["message", `<div class="fd-to">✉ → ${to(e.to)} <span>[${e.msg}]${e.in_reply_to ? ` · answering [${e.in_reply_to}]` : ""}${e.expect_reply ? " · expects a reply" : ""}${e.wake === false ? " · note, doesn't wake them" : ""}</span></div><div class="fd-mail">${esc(e.text)}</div>`];
+    case "message_rejected": return ["message", `<span class="bad">✉ → ${to(e.to)} rejected: ${esc(e.reason)}</span>`];
+    case "tool_call": return /send_message/.test(e.title || "") ? null : ["activity", `<span class="k ${kindOf(e)}">${KIND_LABEL[kindOf(e)]}</span> ${esc(shortTitle(e.title, e.agent))}`];
+    case "permission": return ["activity", `⚠ asked permission: ${esc(e.title)} → ${esc(e.decision)}`];
+    case "turn_start": return e.turn < 2 ? null : ["activity", `⏰ woken by ${(e.messages || []).map((m) => `[${m}]`).join(", ") || "a notice"}`];
+    case "turn_end": return ["activity", "… asleep until a message arrives"];
+    case "agent_spawned": return ["activity", `✚ created ${to(e.child)}`];
+    case "spawn_refused": return ["activity", `<span class="bad">✚ spawn refused: ${esc(e.reason)}</span>`];
+    case "budget_warning": return ["activity", "⚠ used 80% of its budget"];
+    case "budget_exhausted": return ["activity", `<span class="bad">■ out of budget, stopped</span>`];
+    case "agent_done": return ["activity", `✓ finished (${esc(e.stop)})`];
+    case "agent_error": return ["activity", `<span class="bad">✗ error: ${esc(e.error)}</span>`];
+  }
 }
 
 // ------------------------------------------------------------------ one agent
