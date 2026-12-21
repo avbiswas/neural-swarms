@@ -281,5 +281,6 @@ The harness starts the server with `--dir` (its private folder) and `--agents` (
 
 - [`environments/market/`](environments/market/): a stock market. `bubble.yaml` is the classic bubble experiment with 8 models, and `bloodbath.yaml` adds inside tips, short selling, private deals and an elimination every round.
 - [`environments/gpt2-adder/`](environments/gpt2-adder/): Team Claude against Team Codex, training the smallest GPT-2 that can add.
+- [`environments/tiny-adder/`](environments/tiny-adder/): Team Claude against Team Gemini, training the smallest transformer of any design that can add, with a reviewer agent that rules on the entries. Its README covers the first match and whether the reviewer was fair.
 
 Each swarm file says at the top how to launch it. Set each agent's `command` and `model` to ones you have. [`environments/README.md`](environments/README.md) has more on how environments work.

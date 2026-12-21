@@ -42,5 +42,6 @@ serve("hello", TOOLS, call)
 |---|---|---|
 | [`market/`](market/) | one stock in rounds. `bubble.yaml`: the classic bubble experiment, 8 models. `bloodbath.yaml`: inside tips, short selling, private deals, an elimination every round, one survivor | `look`, `order` |
 | [`gpt2-adder/`](gpt2-adder/) | two teams train the smallest GPT-2 that adds numbers up to 9999. The arena scores every entry itself and runs the clock | `submit`, `leaderboard` |
+| [`tiny-adder/`](tiny-adder/) | the same challenge with the architecture open: teams bring their own tokenizer and transformer. The arena checks the code, scores it in a sandbox and runs the clock; a reviewer agent reads the best entries | `submit`, `leaderboard`, `read_entry`, `rule` |
 
 Each swarm file says at the top how to launch it.
