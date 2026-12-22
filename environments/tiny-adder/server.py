@@ -31,7 +31,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from mcp import args, out, send, serve  # noqa: E402
+from mcp import args, out, send, serve, show  # noqa: E402
 
 QUALIFY = 99.0  # percent
 REVIEWER, REVIEW_MINUTES = "reviewer", 6
@@ -207,6 +207,8 @@ class Arena:
     def save(self, result=None):
         (self.folder / "leaderboard.json").write_text(json.dumps({"entries": self.entries, "result": result}, indent=1))
         (self.folder / "leaderboard.txt").write_text(self.board() + ("\n\n" + result if result else "") + "\n")
+        show({"entries": [{k: v for k, v in e.items() if k != "weights"} for e in self.entries], "qualify": QUALIFY,
+              "teams": sorted({team(a) for a in self.agents}), "deadline": self.deadline, "result": result})
 
 
 def main():

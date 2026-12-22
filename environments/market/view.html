@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The market</title>
+<!-- The market in the Feed: price against what a share is worth, every trader ranked by net worth,
+     and each round's orders. Drawn from Market.state(), which server.py shows after every order. -->
+<style>
+  body { overflow: hidden; font-family: var(--mono); display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(250px, 1fr); }
+  main { min-width: 0; min-height: 0; padding: 18px 20px; display: flex; flex-direction: column; }
+  header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 22px; font-size: 12px; color: var(--muted); }
+  header b { font: 600 22px/1.2 var(--sans); color: var(--paper); }
+  header strong { font-weight: 500; color: var(--paper); }
+  #chart { flex: 1 1 46%; min-height: 150px; margin-top: 10px; }
+  svg { display: block; width: 100%; height: 100%; overflow: visible; font: 11px var(--mono); }
+  .grid { stroke: var(--line); } .tick { fill: var(--faint); }
+  .value { fill: none; stroke: var(--muted); stroke-width: 2; stroke-dasharray: 5 4; }
+  .price { fill: none; stroke: var(--signal); stroke-width: 2; }
+  .dot { fill: var(--signal); stroke: var(--ink); stroke-width: 2; }
+  .name { fill: var(--text); } .out { fill: var(--bad); }
+  .col { fill: transparent; cursor: pointer; } .col:hover { fill: rgba(233, 228, 218, .04); } .col.on { fill: rgba(233, 228, 218, .07); }
+  #book { flex: 1 1 54%; min-height: 0; overflow: auto; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 12px; }
+  #book h2 { margin: 0 0 8px; font: 500 12.5px var(--mono); color: var(--paper); }
+  #book h2 span { color: var(--muted); font-weight: 400; }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 3px 14px 3px 0; vertical-align: top; white-space: nowrap; }
+  td:last-child { white-space: normal; color: var(--muted); width: 100%; padding-right: 0; }
+  .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 8px; }
+  .faint { color: var(--faint); }
+  aside { min-height: 0; border-left: 1px solid var(--line); position: relative; overflow: hidden; }
+  .trader { position: absolute; left: 0; right: 0; height: var(--h); padding: 9px 18px; border: 0; border-bottom: 1px solid var(--line); background: none;
+            font: inherit; color: inherit; text-align: left; cursor: pointer; display: flex; flex-direction: column; justify-content: center; gap: 5px; }
+  .live .trader { transition: transform .6s cubic-bezier(.3, .8, .3, 1), opacity .6s; }
+  .trader:hover, .trader.on, .trader:focus-visible { background: var(--panel); outline: none; }
+  .trader.gone { opacity: .42; }
+  .line { display: flex; align-items: baseline; gap: 8px; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+  .line b { font: 500 13px var(--mono); color: var(--paper); overflow: hidden; text-overflow: ellipsis; }
+  .line .worth { margin-left: auto; font-size: 15px; color: var(--paper); font-variant-numeric: tabular-nums; }
+  .line .right { margin-left: auto; overflow: hidden; text-overflow: ellipsis; }
+  .tip { color: var(--warn); font-size: 11px; }
+  .bar { height: 4px; border-radius: 2px; background: var(--raise); }
+  .bar i { display: block; height: 100%; border-radius: 2px; }
+  .live .bar i { transition: width .6s; }
+</style>
+</head>
+<body>
+<main><header id="head">waiting for the market to open…</header><div id="chart"></div><div id="book"></div></main>
+<aside id="traders"></aside>
+<script>
+const $ = (id) => document.getElementById(id), esc = swarm.esc, num = (x) => Math.round(x).toLocaleString("en-US");
+let m = null, picked = null, selected = null;  // m: the market's state; picked: the round to show (null: the latest)
+const cards = new Map();
+const value = (r) => (m.rules.dividends[0] + m.rules.dividends[1]) / 2 * Math.max(0, m.rules.rounds - r + 1);
+const worth = (t) => t.cash + t.shares * value(m.round);
+const order = (o) => (o.side === "HOLD" ? "hold" : `${o.side.toLowerCase()} ${o.qty} at ${o.price}`);
+const sw = (n) => `<i class="sw" style="background:${swarm.agent(n).color}"></i>`;
+
+function draw(live) {
+  if (!m) return;
+  document.body.classList.toggle("live", !!live);
+  const over = m.round > m.rules.rounds, names = Object.keys(m.traders);
+  const ranked = names.sort((a, b) => m.traders[b].alive - m.traders[a].alive || (m.traders[b].out || 0) - (m.traders[a].out || 0) || worth(m.traders[b]) - worth(m.traders[a]));
+  const left = ranked.filter((n) => m.traders[n].alive);
+  $("head").innerHTML = over ? `<b>${esc(ranked[0])} wins</b><span>with <strong>${num(m.traders[ranked[0]].cash)}</strong> cash after ${m.rules.rounds} rounds</span>`
+    : `<b>Round ${m.round} of ${m.rules.rounds}</b><span>a share is worth <strong>${value(m.round)}</strong> on average</span>
+       <span><strong>${Object.keys(m.orders).length}</strong> of ${left.length} orders in</span>`;
+  drawChart(); drawBook(); drawTraders(ranked, over);
+}
+
+function drawChart() {
+  const box = $("chart"), W = box.clientWidth, H = box.clientHeight, L = 40, R = 84, T = 14, B = 40, N = m.rules.rounds;
+  const top = Math.max(value(1), ...m.history.map((h) => h.price || 0)) * 1.08, step = [5, 10, 20, 25, 50, 100, 200, 500, 1000].find((s) => top / s <= 5) || 2000;
+  const w = (W - L - R) / N, x = (r) => L + (r - .5) * w, y = (v) => T + (1 - v / top) * (H - T - B);
+  let s = "";
+  for (let v = 0; v <= top; v += step) s += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text class="tick" x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
+  const rounds = Array.from({ length: N }, (_, i) => i + 1), traded = m.history.filter((h) => h.price != null);
+  s += `<path class="value" d="M${rounds.map((r) => `${x(r)} ${y(value(r))}`).join("L")}"/>`;
+  if (traded.length) s += `<path class="price" d="M${traded.map((h) => `${x(h.round)} ${y(h.price)}`).join("L")}"/>`;
+  s += traded.map((h) => `<circle class="dot" cx="${x(h.round)}" cy="${y(h.price)}" r="5"/>`).join("");
+  const yv = y(value(N)), end = traded.at(-1);
+  s += `<text class="tick" x="${x(N) + 12}" y="${yv + 4}">avg value</text>`;
+  if (end) { const near = end.round === N && Math.abs(y(end.price) - yv) < 14; s += `<text class="name" x="${x(end.round) + 12}" y="${y(end.price) + (near ? -12 : -6)}">price ${end.price}</text>`; }
+  s += rounds.map((r) => { const h = m.history[r - 1];
+    const fit = Math.floor(w / 6.8) - 3, out = h?.out && (h.out.length > fit ? h.out.slice(0, fit - 1) + "…" : h.out);
+    return `<text class="${r === m.round ? "name" : "tick"}" x="${x(r)}" y="${H - 22}" text-anchor="middle">${r === 1 && w > 60 ? "round 1" : r}</text>` +
+      (out ? `<text class="out" x="${x(r)}" y="${H - 6}" text-anchor="middle">✕ ${esc(out)}</text>` : ""); }).join("");
+  s += m.history.map((h) => `<rect class="col ${picked === h.round ? "on" : ""}" data-r="${h.round}" x="${x(h.round) - w / 2}" y="0" width="${w}" height="${H}"><title>Round ${h.round}: ${h.price == null ? "no trade" : `price ${h.price}, ${h.volume} shares`}, worth ${h.value}, dividend ${h.dividend}${h.out ? `, ${esc(h.out)} eliminated` : ""}</title></rect>`).join("");
+  box.innerHTML = `<svg>${s}</svg>`;
+  for (const c of box.querySelectorAll(".col")) c.onclick = () => { picked = picked === +c.dataset.r ? null : +c.dataset.r; draw(false); };
+}
+
+function drawBook() {
+  const h = m.history[(picked ?? m.history.length) - 1];
+  if (!h) return ($("book").innerHTML = `<p class="faint">No round has cleared yet.</p>`);
+  $("book").innerHTML = `<h2>Round ${h.round}: ${h.price == null ? "no trade" : `${h.volume} shares at ${h.price}`} <span>· each share paid ${h.dividend}` +
+    `${h.tipped.length ? ` · tipped off: ${h.tipped.map(esc).join(", ")}` : ""}${h.out ? ` · ${esc(h.out)} eliminated` : ""}</span></h2>
+    <table>${Object.entries(h.orders).map(([n, o]) => `<tr><td>${sw(n)}${esc(n)}</td><td>${order(o)}</td>
+      <td class="faint">${h.fills[n] ? `got ${Math.abs(h.fills[n])}` : o.side === "HOLD" ? "" : "unfilled"}</td><td>${esc(o.note)}</td></tr>`).join("")}</table>`;
+}
+
+function drawTraders(ranked, over) {
+  const box = $("traders"), h = Math.min(86, box.clientHeight / ranked.length), most = Math.max(1, ...ranked.map((n) => worth(m.traders[n])));
+  box.style.setProperty("--h", `${h}px`);
+  ranked.forEach((n, i) => {
+    const t = m.traders[n], o = m.orders[n];
+    if (!cards.has(n)) {
+      const el = document.createElement("button");
+      el.onclick = () => { selected = selected === n ? null : n; swarm.select(selected); draw(false); };
+      el.innerHTML = `<div class="line"></div><div class="bar"><i></i></div><div class="line"></div>`;
+      box.append(el); cards.set(n, el);
+    }
+    const el = cards.get(n), [first, bar, second] = el.children;
+    el.className = `trader ${t.alive ? "" : "gone"} ${selected === n ? "on" : ""}`;
+    el.style.transform = `translateY(${i * h}px)`;
+    first.innerHTML = `${sw(n)}<b>${esc(n)}</b>${!over && t.alive && m.tipped.includes(n) ? `<span class="tip">knows the dividend</span>` : ""}<span class="worth">${num(worth(t))}</span>`;
+    bar.firstChild.style.cssText = `width:${Math.max(0, 100 * worth(t) / most)}%; background:${swarm.agent(n).color}`;
+    second.innerHTML = `<span>${num(t.cash)} cash · ${t.shares} shares</span><span class="right">${!t.alive ? `✕ out after round ${t.out}` : over ? "" : o ? order(o) : "deciding…"}</span>`;
+    second.style.display = h < 58 ? "none" : "";
+  });
+}
+
+addEventListener("resize", () => draw(false));
+swarm.on({ state: (s) => { m = s; }, draw });
+</script>
+</body>
+</html>

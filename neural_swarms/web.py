@@ -8,11 +8,14 @@ HTTP server, and Server-Sent Events for the live stream.
   /api/runs/<id>/events            the run's events, live (SSE); reconnects pick up where they left off
   /api/runs/<id>/files             every file in the run folder, with size and last change
   /api/runs/<id>/file?path=...     one file's contents
+  /api/runs/<id>/renderer          the page the Feed draws the run with: the swarm's own, or ours
+                                   (web/renderer.html; ?default asks for it), with web/bridge.js put in
 
 Read-only, like every view: it never writes to a run or talks to an agent.
 """
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -25,6 +28,10 @@ from .home import RUNS
 PAGE = Path(__file__).resolve().parent / "web" / "index.html"
 PRIVATE = ("homes", "settings")  # agents' own homes (sessions, keys in memory) and sandbox settings
 ASSETS = {"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
+# A renderer is written by an agent and shows what agents said, so it gets no trust: an origin of
+# its own (it can't read this server's pages) and no network. It only hears what the Feed posts to it.
+RENDERER_RULES = ("sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+                  "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:")
 MAX_FILE = 512 * 1024  # bigger files are cut; this is a viewer, not a download server
 
 
@@ -69,15 +76,29 @@ def inside(run_id, rel):
     return path if path.is_file() else None
 
 
+def renderer(run_id, default=False):
+    """The run's renderer (or ours), with the bridge that gives it `swarm` placed before its own scripts."""
+    page = RUNS / run_id / "renderer.html"
+    text = (PAGE.parent / "renderer.html" if default or not page.is_file() else page).read_text()
+    bridge = f"<script>\n{(PAGE.parent / 'bridge.js').read_text()}\n</script>"
+    for tag in (r"<head(\s[^>]*)?>", r"<html(\s[^>]*)?>", r"<!doctype[^>]*>"):
+        if found := re.search(tag, text, re.I):
+            return text[:found.end()] + bridge + text[found.end():]
+    return "<!doctype html>" + bridge + text
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # keep the supervisor's terminal for the supervisor
 
-    def send(self, body, kind="application/json", status=200):
+    def send(self, body, kind="application/json", status=200, rules=None):
         data = body if isinstance(body, bytes) else body.encode()
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
+        if rules:
+            self.send_header("Content-Security-Policy", rules)
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
 
@@ -86,7 +107,8 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in url.path.split("/") if p]
         try:
             if not parts:
-                return self.send(PAGE.read_bytes(), "text/html; charset=utf-8")
+                # frame-src: a renderer can't send its frame to another site, taking the run's events along
+                return self.send(PAGE.read_bytes(), "text/html; charset=utf-8", rules="frame-src 'self'")
             if len(parts) == 1 and parts[0] in ASSETS:
                 return self.send((PAGE.parent / parts[0]).read_bytes(), ASSETS[parts[0]])
             if parts == ["api", "runs"]:
@@ -100,6 +122,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.stream(run_id)
                 if what == "files":
                     return self.send(json.dumps(files(run_id)))
+                if what == "renderer":
+                    default = "default" in parse_qs(url.query, keep_blank_values=True)
+                    return self.send(renderer(run_id, default), "text/html; charset=utf-8", rules=RENDERER_RULES)
                 if what == "file":
                     path = inside(run_id, parse_qs(url.query).get("path", [""])[0])
                     if not path:

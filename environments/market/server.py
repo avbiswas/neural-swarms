@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
 from market import RULES, Market  # noqa: E402
-from mcp import args, send, serve  # noqa: E402
+from mcp import args, send, serve, show  # noqa: E402
 
 TOOLS = [
     {"name": "look",
@@ -43,6 +43,7 @@ def main():
 
     def save():
         (a.dir / "state.json").write_text(json.dumps(market.state(), indent=1))
+        show(market.state())  # view.html draws it
 
     def call(me, tool, given):
         if me not in market.traders:

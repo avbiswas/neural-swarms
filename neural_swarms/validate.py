@@ -7,6 +7,7 @@ neural-swarm-god agent - can fix it and run this again.
 """
 
 import argparse
+import re
 import shutil
 import sys
 from collections import Counter
@@ -53,6 +54,7 @@ def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> 
             where = Path(part) if Path(part).is_absolute() or base is None else base / part
             if not where.is_file():
                 problems.append(f"environment {config.environment.name}: no file {where}")
+    problems += check_renderer(config, base)
     for agent in [*config.agents, *config.templates]:
         if Path(agent.command[0]).name not in COMMANDS:
             problems.append(f"{agent.id}: command '{agent.command[0]}' isn't allowed (allowed: {', '.join(COMMANDS)})")
@@ -71,6 +73,26 @@ def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> 
 
     problems += check_models(config)
     problems += check_links(config)
+    return problems
+
+
+def check_renderer(config: SwarmConfig, base: Path | None) -> list[str]:
+    """The Feed's page for this swarm: it's there, it listens to the run, and it needs nothing from
+    the internet (the dashboard blocks that, so it would show up broken)."""
+    page = config.renderer
+    if config.renderer_file:
+        if base is None:
+            return ["renderer_file needs a swarm file on disk; put the page inline in renderer"]
+        if not (base / config.renderer_file).is_file():
+            return [f"renderer_file {config.renderer_file} does not exist"]
+        page = (base / config.renderer_file).read_text()
+    if page is None:
+        return []
+    problems = []
+    if "swarm.on(" not in page:
+        problems.append("renderer: it never calls swarm.on({...}), so it would stay empty")
+    if re.search(r"""(<script[^>]*\ssrc|<link[^>]*\shref|<img[^>]*\ssrc)\s*=\s*["']?(https?:)?//|@import|\bfetch\(""", page):
+        problems.append("renderer: it loads something from the network, which is blocked; put everything in the page")
     return problems
 
 

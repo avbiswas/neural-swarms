@@ -2,7 +2,7 @@
 //
 //   #/                              every run
 //   #/run/<id>                      overview: goal, timeline, agents, outputs
-//   #/run/<id>/feed                 every agent's messages and text in one stream
+//   #/run/<id>/feed                 the run on one screen (its renderer), replay, and the log beside it
 //   #/run/<id>/agent/<name>         one agent's transcript
 //   #/run/<id>/file/<path>          one file, reloaded as it changes
 
@@ -21,7 +21,7 @@ const enc = encodeURIComponent;
 let S = fresh(null);
 function fresh(runId) {
   return { runId, source: null, timers: [], swarm: null, agents: {}, order: [], start: null, end: null, final: null,
-           files: [], view: null, dirty: false, msgs: {}, spawns: [] };
+           files: [], view: null, dirty: false, msgs: {}, spawns: [], all: [] };  // all: every event, in order
 }
 
 function agentFor(name) {
@@ -95,6 +95,8 @@ function shortTitle(title, agent) {
 // ------------------------------------------------------------------ events
 
 function onEvent(e) {
+  S.all.push(e);
+  if (S.view?.kind === "feed") queueFeed(S.view.ctx, null);
   if (e.type === "run_start") {
     S.start = e.ts;
     e.agents.forEach(agentFor);
@@ -103,6 +105,8 @@ function onEvent(e) {
   if (e.type === "run_done") { S.end = e.ts; S.final = e.stopped ? "stopped" : "finished"; return touch(); }
   if (e.type === "swarm_budget_exhausted") { S.cut = e.ts; return touch(); }
   if (e.type === "swarm_budget_warning") { S.warned = e.ts; return touch(); }
+
+  if (!e.agent) return touch();  // the harness's own notes (prices, ...): nobody's lane
 
   const a = agentFor(e.agent);
   a.events.push(e);
@@ -188,11 +192,19 @@ function go(path) { location.hash = `#/run/${enc(S.runId)}${path}`; }
 
 document.addEventListener("keydown", (ev) => {
   if (!S.runId || ev.metaKey || ev.ctrlKey || ev.altKey) return;
-  if (ev.key === "Escape") go("");
-  if (ev.key === "f") go("/feed");
-  const n = Number(ev.key);
-  if (n >= 1 && n <= 9 && S.order[n - 1]) go(`/agent/${enc(S.order[n - 1])}`);
+  if (ev.key === " " && (S.view?.kind !== "feed" || ev.target.tagName === "BUTTON")) return;  // scrolls, or presses it
+  if (ev.key === " ") ev.preventDefault();
+  onKey(ev.key);
 });
+
+function onKey(key) {  // also called for keys pressed inside the feed's screen
+  if (key === "Escape") go("");
+  if (key === "f") go("/feed");
+  if (S.view?.kind === "feed" && key === "l") showLogs(!logsOn);
+  if (S.view?.kind === "feed" && key === " ") play(S.view.ctx);
+  const n = Number(key.trim() || NaN);
+  if (n >= 1 && n <= 9 && S.order[n - 1]) go(`/agent/${enc(S.order[n - 1])}`);
+}
 
 // ------------------------------------------------------------------ runs list
 
@@ -234,7 +246,7 @@ async function openRun(runId) {
   S.source = new EventSource(`/api/runs/${enc(runId)}/events`);
   S.source.onmessage = (m) => onEvent(JSON.parse(m.data));
   refreshFiles();
-  S.timers.push(setInterval(refreshFiles, 1500), setInterval(() => { drawVitals(); if (S.view?.kind === "overview" && !S.final) drawOverview(); }, 1000));
+  S.timers.push(setInterval(refreshFiles, 1500), setInterval(() => { drawVitals(); if (S.view?.kind === "overview" && !S.final) drawOverview(); if (S.view?.kind === "feed") tick(S.view.ctx); }, 1000));
   touch();
 }
 
@@ -583,26 +595,51 @@ function drawOutputs() {
 
 // ------------------------------------------------------------------ feed
 //
-// Every agent in one stream, in the order things happened, newest at the bottom.
+// The run on one screen: its renderer (a page made for this swarm, or web/renderer.html) in a
+// frame, a scrubber to replay it, and beside it the log: every agent in one stream, in the order
+// things happened, newest at the bottom.
 
 const FEED_KINDS = [["message", "messages", "what agents send each other"], ["text", "agent text", "what each agent says as it works"],
                     ["activity", "activity", "tool calls, permissions, waking, sleeping, finishing"]];
 const feedOff = new Set(["activity"]);  // kinds the user switched off; kept while moving between views
+let logsOn = true, plainScreen = false;  // plainScreen: our renderer, though the swarm has its own
 const wall = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
-const atBottom = () => { const s = $("stage"); return s.scrollTop + s.clientHeight >= s.scrollHeight - 80; };
-const toBottom = () => $("stage").scrollTo({ top: $("stage").scrollHeight, behavior: "instant" });
+const scroller = () => $("feed-scroll") || $("stage");
+const atBottom = () => { const s = scroller(); return s.scrollTop + s.clientHeight >= s.scrollHeight - 80; };
+const toBottom = () => scroller().scrollTo({ top: scroller().scrollHeight, behavior: "instant" });
 
 function showFeed() {
-  const ctx = { queue: S.order.flatMap((n) => S.agents[n].events).sort((p, q) => p.id - q.id), timer: null, open: {}, last: null, el: null };
+  if (S.view?.kind === "feed") return;
+  const ctx = { queue: S.order.flatMap((n) => S.agents[n].events).sort((p, q) => p.id - q.id), timer: null, open: {}, last: null, el: null,
+                rows: [], past: 0,  // the log's rows, and how many of them have happened at the moment on screen
+                frame: null, shown: null, ready: false, sent: 0,  // the newest frame, the visible one, events posted to the newest
+                at: null, playing: false, speed: null };  // at: the moment being replayed; null: the present
   S.view = { kind: "feed", ctx };
-  $("stage").innerHTML = `<div class="page feed-page">
-    <div class="feed-bar">${FEED_KINDS.map(([kind, label, title]) =>
-      `<button class="feed-toggle" data-k="${kind}" title="${title}" aria-pressed="${!feedOff.has(kind)}">${label}</button>`).join("")}</div>
-    <div class="feed" id="feed"></div>
-    <button class="follow" id="follow" hidden>follow live ↓</button></div>`;
+  $("stage").innerHTML = `<div class="feed-page ${logsOn ? "" : "no-logs"}" id="feed-page">
+    <div class="feed-main">
+      <div class="feed-screen" id="feed-screen"><p class="feed-wait">waiting for the harness to start…</p></div>
+      <div class="feed-oops" id="feed-oops" hidden></div>
+      <div class="feed-scrub">
+        <button class="scrub-play" id="scrub-play" title="Play (space)" aria-label="Play">▶</button>
+        <span id="scrub-now">0:00</span>
+        <input type="range" id="scrub" min="0" max="1" step="any" value="1" aria-label="Moment in the run">
+        <span id="scrub-end">0:00</span>
+        <button class="feed-toggle" id="scrub-speed" title="Playback speed"></button>
+        <button class="feed-toggle" id="scrub-live" title="Back to the latest"></button>
+        <button class="feed-toggle" id="screen-which" hidden></button>
+        <button class="feed-toggle" id="logs-toggle" title="Show or hide the logs (l)">logs</button>
+      </div>
+    </div>
+    <aside class="feed-logs">
+      <div class="feed-bar">${FEED_KINDS.map(([kind, label, title]) =>
+        `<button class="feed-toggle" data-k="${kind}" title="${title}" aria-pressed="${!feedOff.has(kind)}">${label}</button>`).join("")}</div>
+      <div class="feed-only" id="feed-only" hidden></div><style id="feed-only-css"></style>
+      <div class="feed-scroll" id="feed-scroll"><div class="feed" id="feed"></div>
+        <button class="follow" id="follow" hidden>follow live ↓</button></div>
+    </aside></div>`;
   ctx.el = $("feed");
   const applyKinds = () => { for (const [kind] of FEED_KINDS) ctx.el.classList.toggle(`no-${kind}`, feedOff.has(kind)); };
-  for (const b of $("stage").querySelectorAll(".feed-toggle")) b.onclick = () => {
+  for (const b of $("stage").querySelectorAll(".feed-toggle[data-k]")) b.onclick = () => {
     const stick = atBottom(), kind = b.dataset.k;
     feedOff.has(kind) ? feedOff.delete(kind) : feedOff.add(kind);
     b.setAttribute("aria-pressed", !feedOff.has(kind));
@@ -610,17 +647,179 @@ function showFeed() {
     if (stick) toBottom();
   };
   $("follow").onclick = toBottom;
-  applyKinds(); flushFeed(ctx); toBottom();
+  // a click on a row's time puts that moment on the screen
+  ctx.el.onclick = (ev) => { const t = ev.target.closest("time"); if (t) seek(ctx, Number(t.dataset.ts)); };
+  $("scrub").oninput = () => seek(ctx, Number($("scrub").value));
+  $("scrub-play").onclick = () => play(ctx);
+  $("scrub-live").onclick = () => seek(ctx, null);
+  $("scrub-speed").onclick = () => { ctx.speed = SPEEDS[(SPEEDS.indexOf(ctx.speed) + 1) % SPEEDS.length]; drawScrub(ctx); };
+  $("logs-toggle").onclick = () => showLogs(!logsOn);
+  $("screen-which").onclick = () => { plainScreen = !plainScreen; loadScreen(ctx); };
+  applyKinds(); flushFeed(ctx); toBottom(); showLogs(logsOn); loadScreen(ctx);
   drawRail(); drawVitals();
+}
+
+function showLogs(on) {
+  logsOn = on;
+  $("feed-page")?.classList.toggle("no-logs", !on);
+  $("logs-toggle")?.setAttribute("aria-pressed", on);
+}
+
+// Only one agent in the log: what it did, and the messages it got.
+function selectAgent(name) {
+  const box = $("feed-only");
+  if (!box) return;
+  const a = S.agents[name];
+  box.hidden = !a;
+  const q = a && CSS.escape(name);
+  $("feed-only-css").textContent = a ? `.feed .fd:not([data-a="${q}"]):not([data-to="${q}"]) { display: none; }` : "";
+  if (a) {
+    showLogs(true);
+    box.innerHTML = `<span class="swatch" style="background:${a.color}"></span><b>${esc(name)}</b>
+      <a href="#/run/${enc(S.runId)}/agent/${enc(name)}">full transcript</a><button class="feed-toggle" aria-label="Show everyone">✕ everyone</button>`;
+    box.querySelector("button").onclick = () => selectAgent(null);
+  }
+  toBottom();
+}
+
+// ---- the screen. The renderer only ever goes forward: it hears each event once, in order. To go
+// back, a new frame is built out of sight, brought to the moment, and swapped in.
+
+function loadScreen(ctx) {
+  const own = S.swarm?.renderer, frame = document.createElement("iframe");
+  if (ctx.frame && ctx.frame !== ctx.shown) ctx.frame.remove();  // never got to be seen
+  Object.assign(ctx, { frame, ready: false, sent: 0 });
+  frame.setAttribute("sandbox", "allow-scripts");
+  frame.title = "The run, drawn";
+  frame.src = `/api/runs/${enc(S.runId)}/renderer${own && !plainScreen ? "" : "?default"}`;
+  $("feed-oops").hidden = true;
+  $("screen-which").hidden = !own;
+  $("screen-which").textContent = plainScreen ? "this swarm's view" : "plain view";
+  $("feed-screen").append(frame);
+}
+
+window.addEventListener("message", (ev) => {
+  const ctx = S.view?.kind === "feed" && S.view.ctx, m = ev.data?.swarm;
+  if (!ctx || !m || ![ctx.frame?.contentWindow, ctx.shown?.contentWindow].includes(ev.source)) return;
+  if (m.key) return onKey(m.key);
+  if ("select" in m) return selectAgent(m.select);
+  if (ev.source !== ctx.frame.contentWindow) return;
+  if (m.ready) { ctx.ready = true; syncScreen(ctx, false); }
+  if (m.drawn && ctx.shown !== ctx.frame) { ctx.shown?.remove(); ctx.shown = ctx.frame; ctx.shown.classList.add("on"); }
+  if (m.error) {
+    const own = S.swarm?.renderer && !plainScreen;
+    $("feed-oops").hidden = false;
+    $("feed-oops").textContent = `The renderer hit an error: ${m.error}${own ? " · “plain view” below shows the run without it" : ""}`;
+  }
+});
+
+const about = () => ({ id: S.runId, name: S.swarm?.name, goal: S.swarm?.goal, environment: S.swarm?.environment?.name ?? null, start: S.start,
+                       agents: (S.swarm?.agents || []).map((a) => card(agentFor(a.id))) });
+const card = (a) => ({ id: a.name, model: a.model, role: a.role, color: a.color, budget: a.budget });
+const tell = (ctx, m) => ctx.frame.contentWindow.postMessage(
+  { agents: Object.fromEntries(S.order.map((n) => [n, card(S.agents[n])])), ...m }, "*");
+
+// How many events have happened by ts.
+function eventsBy(ts) {
+  let lo = 0, hi = S.all.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; S.all[mid].ts <= ts ? lo = mid + 1 : hi = mid; }
+  return lo;
+}
+
+// Bring the screen to the moment the user is watching.
+function syncScreen(ctx, live) {
+  const upto = ctx.at == null ? S.all.length : eventsBy(ctx.at), now = ctx.at ?? (S.end || Date.now() / 1000);
+  if (ctx.ready && upto < ctx.sent) loadScreen(ctx);  // back in time
+  else if (ctx.ready && upto > ctx.sent) {
+    tell(ctx, { ...(ctx.sent ? {} : { run: about() }), events: S.all.slice(ctx.sent, upto), live, now });
+    ctx.sent = upto;
+  }
+  drawPast(ctx); drawScrub(ctx);
+}
+
+// Clocks in the renderer keep going while nothing happens.
+function tick(ctx) {
+  if (ctx.ready && ctx.sent && ctx.at == null && !S.final) tell(ctx, { tick: true, now: Date.now() / 1000 });
+}
+
+// While replaying, what hasn't happened yet is dim in the log, and the log keeps up.
+function drawPast(ctx) {
+  const n = ctx.rows.length;
+  let to = ctx.past;
+  if (ctx.at == null) to = n;
+  else {
+    while (to < n && ctx.rows[to].e.ts <= ctx.at) to++;
+    while (to > 0 && ctx.rows[to - 1].e.ts > ctx.at) to--;
+  }
+  for (let i = Math.min(to, ctx.past); i < Math.max(to, ctx.past); i++) ctx.rows[i].el.classList.toggle("later", i >= to);
+  if (ctx.at != null && to !== ctx.past) {
+    let i = to - 1;
+    while (i > 0 && !ctx.rows[i].el.offsetParent) i--;  // hidden by a filter
+    const el = ctx.rows[i]?.el, box = $("feed-scroll");
+    if (el?.offsetParent) box.scrollTop += el.getBoundingClientRect().bottom - box.getBoundingClientRect().bottom + 60;
+  }
+  ctx.past = to;
+}
+
+// ---- replay
+
+const SPEEDS = [1, 4, 16, 64, 256];
+
+function seek(ctx, ts, live = false) {
+  const last = S.all.at(-1)?.ts ?? 0;
+  if (!live) ctx.playing = false;
+  ctx.at = ts == null || ts >= last ? null : ts;
+  syncScreen(ctx, live);
+  if (ctx.at == null) toBottom();
+}
+
+function play(ctx) {
+  if (ctx.playing) { ctx.playing = false; return drawScrub(ctx); }
+  if (S.all.length < 2) return;
+  if (ctx.at == null) seek(ctx, S.all[0].ts);  // from the start
+  ctx.playing = true;
+  let before = performance.now();
+  const frame = (now) => {
+    if (S.view?.ctx !== ctx || !ctx.playing) return;
+    const passed = Math.min(0.1, (now - before) / 1000) * ctx.speed;
+    before = now;
+    if (ctx.ready) {
+      const next = S.all[eventsBy(ctx.at)]?.ts ?? ctx.at;
+      const to = Math.max(ctx.at + passed, next - 1.5 * ctx.speed);  // no more than 1.5 s of nothing
+      if (to >= S.all.at(-1).ts) { ctx.playing = false; return seek(ctx, null, true); }
+      seek(ctx, to, true);
+    }
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+  drawScrub(ctx);
+}
+
+function drawScrub(ctx) {
+  const bar = $("scrub");
+  if (!bar || !S.all.length) return;
+  const t0 = S.start ?? S.all[0].ts, t1 = S.all.at(-1).ts, at = ctx.at ?? t1;
+  ctx.speed ??= S.final ? SPEEDS.find((s) => (t1 - t0) / s <= 90) || SPEEDS.at(-1) : null;  // the whole run in a minute or so
+  bar.min = t0; bar.max = t1; bar.value = at;
+  bar.style.setProperty("--done", `${t1 > t0 ? (100 * (at - t0)) / (t1 - t0) : 100}%`);
+  $("scrub-now").textContent = clock(at - t0); $("scrub-end").textContent = clock(t1 - t0);
+  $("scrub-play").textContent = ctx.playing ? "❚❚" : "▶";
+  $("scrub-play").setAttribute("aria-label", ctx.playing ? "Pause" : "Play");
+  $("scrub-speed").textContent = `${ctx.speed ?? 4}×`;
+  ctx.speed ??= 4;
+  $("scrub-live").textContent = S.final ? "end" : "● live";
+  $("scrub-live").setAttribute("aria-pressed", ctx.at == null);
 }
 
 // Events come in bursts (a whole run at once, on opening it): add them to the page in batches.
 function queueFeed(ctx, e) {
-  ctx.queue.push(e);
+  if (e) ctx.queue.push(e);
   ctx.timer ??= setTimeout(() => {
     ctx.timer = null;
     if (S.view?.ctx !== ctx) return;  // the user moved to another view
     const stick = atBottom(), added = flushFeed(ctx);
+    syncScreen(ctx, ctx.at == null && Date.now() / 1000 - (S.all.at(-1)?.ts ?? 0) < 10);
+    if (ctx.at != null) return;  // replaying: the log stays where the replay is
     if (stick) toBottom();
     else if (added) $("follow").hidden = false;
   }, 100);
@@ -654,11 +853,13 @@ function flushFeed(ctx) {
   const from = ctx.el.children.length;
   ctx.el.insertAdjacentHTML("beforeend", rows.map(({ kind, e, html, raw }) => {
     const a = S.agents[e.agent];
-    return `<div class="fd ${kind}"><time title="${esc(new Date(e.ts * 1000).toLocaleString())}">${wall(e.ts)}<span>+${clock(Math.max(0, e.ts - (S.start ?? e.ts)))}</span></time>
+    return `<div class="fd ${kind}" data-a="${esc(e.agent)}"${e.type === "message" ? ` data-to="${esc(e.to)}"` : ""}><time data-ts="${e.ts}" title="${esc(new Date(e.ts * 1000).toLocaleString())} · click to see this moment">${wall(e.ts)}<span>+${clock(Math.max(0, e.ts - (S.start ?? e.ts)))}</span></time>
       <a class="fd-who" style="color:${a.color}" title="Open this moment in ${esc(e.agent)}'s transcript" href="#/run/${enc(S.runId)}/agent/${enc(e.agent)}?at=${e.id}">${esc(e.agent)}</a>
       <div class="fd-body">${kind === "text" ? `<div class="md">${markdown(raw)}</div>` : html}</div></div>`;
   }).join(""));
-  rows.forEach((row, i) => { row.el = ctx.el.children[from + i]; });
+  rows.forEach((row, i) => { row.el = ctx.el.children[from + i]; row.el.classList.toggle("later", ctx.at != null); });
+  if (ctx.at == null) ctx.past += rows.length;
+  ctx.rows.push(...rows);
   return seen;
 }
 
@@ -674,6 +875,7 @@ function feedRow(e) {
     case "turn_end": return ["activity", "… asleep until a message arrives"];
     case "agent_spawned": return ["activity", `✚ created ${to(e.child)}`];
     case "spawn_refused": return ["activity", `<span class="bad">✚ spawn refused: ${esc(e.reason)}</span>`];
+    case "environment_state_refused": return ["activity", `<span class="bad">✗ its state is too big to show (${k(e.size)} characters, the limit is ${k(e.limit)})</span>`];
     case "budget_warning": return ["activity", "⚠ used 80% of its budget"];
     case "budget_exhausted": return ["activity", `<span class="bad">■ out of budget, stopped</span>`];
     case "agent_done": return ["activity", `✓ finished (${esc(e.stop)})`];
@@ -774,7 +976,7 @@ function appendEvent(ctx, e, replay = false) {
 }
 
 document.addEventListener("scroll", () => {
-  const stage = $("stage"), btn = $("follow");
+  const stage = scroller(), btn = $("follow");
   if (btn && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 80) btn.hidden = true;
 }, true);
 

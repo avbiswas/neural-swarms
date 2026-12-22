@@ -5,6 +5,7 @@ goal: "6 AI traders, one stock, insider tips, an elimination after every round f
 environment:
   name: market
   command: [python3, server.py, --game, bloodbath]
+renderer_file: view.html
 policies:
   trader: {send: ["*"], network: false}
 swarm:

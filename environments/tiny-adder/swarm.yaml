@@ -11,6 +11,7 @@ goal: "Team Claude vs Team Gemini: the smallest transformer that adds numbers up
 environment:
   name: arena
   command: [python3, server.py, --minutes, 45]
+renderer_file: ../arena.html
 policies:
   claude: {send: [claude-1, claude-2, claude-3, claude-4, gemini-1, gemini-2, gemini-3, gemini-4], write: [claude], read: [claude]}
   gemini: {send: [claude-1, claude-2, claude-3, claude-4, gemini-1, gemini-2, gemini-3, gemini-4], write: [gemini], read: [gemini]}

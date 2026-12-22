@@ -57,7 +57,7 @@ launch it; the harness runs it.
    When the swarm changes the user's project, add `--project .` (run it from
    the project's root).
    It prints the swarm's ID and a link to follow it in the browser; give the
-   user both. It starts the supervisor if none is running. If it says no
+   user both (add `/feed` to the link if the swarm has a renderer: that's where it shows). It starts the supervisor if none is running. If it says no
    supervisor came up (you are probably sandboxed), ask the user to run
    `neural-swarm up` in a terminal; the swarm starts as soon as it is up.
    If you can't run `neural-swarm` at all (denied, not installed), say so and
@@ -88,6 +88,9 @@ swarm:
 environment:                       # optional: a world the agents act in (see "Environments")
   name: market                     # its tools appear as the `market` MCP server; its messages come from `market`
   command: [python3, market.py]    # an MCP server over stdio; a relative file is next to the yaml
+
+renderer: |                        # optional, only if the user asks: a page that draws the run (see "The renderer")
+  <!doctype html> ...              # OR renderer_file: view.html (relative to the yaml)
 
 agents:
   - id: editor                     # lowercase letters, digits, dashes; unique
@@ -159,6 +162,18 @@ sent `swarm/stopped {agent}` when an agent stops for good. It is started with
 `--dir <its own folder in the run> --agents a,b,c`. Usually pair it with
 `private: true`. Examples to copy: the `environments/` folder of the
 neural-swarms repo (`mcp.py` holds the plumbing).
+
+**The renderer (optional, off by default).** A swarm can bring one HTML page that
+draws its run in the dashboard's Feed: the board, the price, the scoreboard. It
+is an extra for demos, and no swarm needs one: without it the Feed draws the
+agents and their messages by itself. Write one only when the user asks for it
+(a renderer, a visual, something to show). Never write one for coding work on a
+repo unless asked, and don't hold up a launch to offer one. When asked:
+1. Read `RENDERER.md`, next to this file: what the page gets, its rules, a skeleton.
+2. If there is an environment, have its server call `show(state)` (in `mcp.py`;
+   without it, print `{"jsonrpc": "2.0", "method": "swarm/state", "params":
+   {"state": ...}}`) at the start and after every change. Agents never see it.
+3. Give the page in the swarm file as `renderer:` (inline) or `renderer_file:`.
 
 **Private swarms.** `swarm: {private: true}` stops agents reading each other's
 folders: each sees only its own folder and the shared folders its policies

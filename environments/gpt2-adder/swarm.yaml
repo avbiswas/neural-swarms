@@ -11,6 +11,7 @@ goal: "Team Claude vs Team Codex: the smallest GPT-2 that adds numbers up to 999
 environment:
   name: arena
   command: [python3, server.py, --minutes, 30]
+renderer_file: ../arena.html
 policies:
   player: {send: ["*"], write: [project]}
 swarm:

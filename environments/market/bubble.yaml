@@ -6,6 +6,7 @@ goal: "8 AI traders, one stock with a known, falling value, 10 rounds: do they t
 environment:
   name: market
   command: [python3, server.py, --game, bubble]
+renderer_file: view.html
 policies:
   trader: {send: [], network: false}
 swarm:

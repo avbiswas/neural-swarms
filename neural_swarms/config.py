@@ -101,6 +101,10 @@ class SwarmConfig(Strict):
     policies: dict[Name, Policy] | None = None
     templates: list[AgentConfig] = []  # created while the swarm runs, by agents with a spawn grant
     environment: Environment | None = None  # a world to act in, through MCP tools
+    # How the run looks in the dashboard's Feed: one HTML page, drawn from the run's events and
+    # the environment's state. Left out, the Feed uses its own (web/renderer.html).
+    renderer: str | None = None  # the page itself...
+    renderer_file: str | None = None  # ...or a file holding it (relative to the yaml)
 
     @model_validator(mode="after")
     def a_team(self):
@@ -108,6 +112,8 @@ class SwarmConfig(Strict):
             raise ValueError("a swarm needs at least 2 agents, or 1 that creates others from templates")
         if self.environment and self.environment.name in {a.id for a in [*self.agents, *self.templates]}:
             raise ValueError(f"the environment and an agent are both called {self.environment.name}")
+        if self.renderer is not None and self.renderer_file is not None:
+            raise ValueError("give renderer or renderer_file, not both")
         return self
 
 

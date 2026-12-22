@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The swarm</title>
+<!-- The Feed's own renderer, for a swarm that brings none: who is working, who is asleep, what
+     each one is doing, and messages flying between them. See bridge.js for what `swarm` offers. -->
+<style>
+  body { overflow: hidden; font-family: var(--mono); }
+  #room { position: absolute; inset: 0; }
+  svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .wire { fill: none; stroke-linecap: round; opacity: .3; }
+  .wire.hot { opacity: .9; }
+  .who { position: absolute; width: var(--w); transform: translate(-50%, -50%); padding: 9px 12px 10px; text-align: left; cursor: pointer;
+         font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; transition: border-color .2s; }
+  .who:hover, .who.on, .who:focus-visible { border-color: var(--c); outline: none; }
+  .who.working { border-color: color-mix(in srgb, var(--c) 55%, var(--line)); }
+  .who > div { transition: opacity .4s; }
+  .who.asleep > div, .who.dormant > div { opacity: .65; }
+  .who.done > div { opacity: .5; }
+  .top { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--paper); }
+  .top i { width: 9px; height: 9px; border-radius: 50%; background: var(--c); flex: none; }
+  .asleep .top i, .dormant .top i { background: none; border: 1.5px solid var(--c); }
+  .working .top i { animation: beat 1.6s infinite; }
+  @keyframes beat { 50% { opacity: .35; } }
+  .top b { font-weight: 500; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .top span { font-size: 11px; color: var(--muted); }
+  .doing { margin-top: 4px; height: 3.1em; font-size: 11.5px; line-height: 1.55; color: var(--muted); overflow: hidden;
+           display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+  .failed .doing { color: var(--bad); }
+  #said { position: absolute; left: 50%; top: 50%; width: min(36%, 460px); transform: translate(-50%, -50%); text-align: center;
+          padding: 10px 14px; background: var(--ink); border-radius: 12px; }
+  #said .from { font-size: 12px; color: var(--muted); }
+  #said .from b { font-weight: 500; }
+  #said p { margin: 8px 0 0; font: 16px/1.5 var(--sans); color: var(--paper); overflow-wrap: anywhere;
+            display: -webkit-box; -webkit-line-clamp: var(--lines, 5); -webkit-box-orient: vertical; overflow: hidden; }
+  .fly { position: absolute; left: 0; top: 0; width: 12px; height: 9px; margin: -4.5px 0 0 -6px; border-radius: 2px; pointer-events: none; }
+  @media (prefers-reduced-motion: reduce) { .fly { display: none; } .working .top i { animation: none; } }
+</style>
+</head>
+<body>
+<div id="room"><svg id="wires"></svg><div id="said"></div></div>
+<script>
+const room = document.getElementById("room"), said = document.getElementById("said"), wires = document.getElementById("wires");
+const who = new Map();    // name -> {state, doing, el, x, y}
+const mail = new Map();   // "a|b" -> how many messages went between them
+let last = null, selected = null, flying = [];
+
+function add(name) {
+  if (who.has(name)) return who.get(name);
+  const a = { state: "dormant", doing: "", el: document.createElement("button"), x: 0, y: 0 };
+  a.el.innerHTML = `<div class="top"><i></i><b></b><span></span></div><div class="doing"></div>`;
+  a.el.querySelector("b").textContent = name;
+  a.el.onclick = () => { selected = selected === name ? null : name; swarm.select(selected); draw(); };
+  room.append(a.el);
+  who.set(name, a);
+  place();
+  return a;
+}
+
+const plain = (s) => String(s).replace(/[*_`#>|]/g, "").replace(/\s+/g, " ").trim();
+// "write_file /long/way/to/notes.md" -> "write_file notes.md"; "mcp__market__order" -> "market: order"
+const tool = (t) => String(t || "").replace(/mcp__(\w+?)__/, "$1: ").split(" ").map((w) => w.split("/").filter(Boolean).pop() || w).join(" ");
+
+function event(e, live) {
+  if (e.type === "agent_spawned") { add(e.child).doing = `created by ${e.agent}`; return; }
+  const a = who.get(e.agent);
+  switch (e.type) {
+    case "message":
+      last = e;
+      if (e.to !== e.agent) { const key = [e.agent, e.to].sort().join("|"); mail.set(key, (mail.get(key) || 0) + 1); }
+      if (live) flying.push(e);
+      break;
+    case "text": if (a && e.text.trim()) a.doing = plain(e.text); break;
+    case "tool_call": if (a && !/send_message/.test(e.title)) a.doing = "→ " + tool(e.title); break;
+    case "agent_start": case "turn_start": if (a) a.state = "working"; break;
+    case "turn_end": if (a) a.state = "asleep"; break;
+    case "agent_done": if (a) a.state = e.stop === "never started" ? "dormant" : "done"; break;
+    case "agent_error": if (a) { a.state = "failed"; a.doing = e.error; } break;
+  }
+}
+
+// Everyone around the edge of an ellipse; two face each other.
+function place() {
+  const W = room.clientWidth, H = room.clientHeight, n = who.size, w = Math.min(230, W / (n > 5 ? 4.4 : 3.4));
+  room.style.setProperty("--w", `${w}px`);
+  room.style.setProperty("--lines", H < 560 ? 3 : 6);
+  let i = 0;
+  for (const a of who.values()) {
+    const t = (n === 2 ? Math.PI : -Math.PI / 2) + (i++ * 2 * Math.PI) / n;
+    a.x = W / 2 + Math.cos(t) * (W / 2 - w / 2 - 24);
+    a.y = H / 2 + Math.sin(t) * (H / 2 - 64);
+    a.el.style.left = `${a.x}px`; a.el.style.top = `${a.y}px`;
+  }
+}
+
+// The line between two agents, bent a little toward the middle.
+function path(a, b) {
+  const cx = room.clientWidth / 2, cy = room.clientHeight / 2, mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+  return `M${a.x} ${a.y} Q${mx + (cx - mx) * .35} ${my + (cy - my) * .35} ${b.x} ${b.y}`;
+}
+
+function draw() {
+  for (const [name, a] of who) {
+    a.el.className = `who ${a.state} ${selected === name ? "on" : ""}`;
+    a.el.style.setProperty("--c", swarm.agent(name).color);
+    a.el.title = swarm.agent(name).role || "";
+    a.el.querySelector("span").textContent = a.state === "dormant" ? "not started" : a.state;
+    a.el.querySelector(".doing").textContent = a.doing || swarm.agent(name).role;
+  }
+  wires.innerHTML = [...mail].map(([key, n]) => {
+    const [a, b] = key.split("|").map((x) => who.get(x));
+    if (!a || !b) return "";
+    const hot = last && key === [last.agent, last.to].sort().join("|");
+    return `<path class="wire ${hot ? "hot" : ""}" d="${path(a, b)}" stroke="${hot ? swarm.agent(last.agent).color : "var(--muted)"}" stroke-width="${Math.min(5, 1 + Math.log2(n))}"/>`;
+  }).join("");
+  const name = (n) => `<b style="color:${swarm.agent(n).color}">${swarm.esc(n)}</b>`;
+  said.innerHTML = last ? `<div class="from">${name(last.agent)} → ${name(last.to)} · ${swarm.clock(last.ts)}</div><p>${swarm.esc(plain(last.text))}</p>`
+    : `<div class="from">${swarm.esc(swarm.run?.name || "")}</div><p>${swarm.esc(swarm.run?.goal || "")}</p>`;
+  for (const e of flying.splice(0).slice(-6)) fly(who.get(e.agent), who.get(e.to), swarm.agent(e.agent).color);
+}
+
+function fly(a, b, color) {
+  if (!a || !b) return;
+  const dot = document.createElement("div");
+  dot.className = "fly";
+  dot.style.cssText = `background:${color}; offset-path: path("${path(a, b)}"); offset-rotate: 0deg;`;
+  room.append(dot);
+  dot.animate([{ offsetDistance: "0%" }, { offsetDistance: "100%" }], { duration: 900, easing: "ease-in-out" }).onfinish = () => dot.remove();
+}
+
+addEventListener("resize", () => { place(); draw(); });
+swarm.on({ start: (run) => run.agents.forEach((a) => add(a.id)), event, draw });
+</script>
+</body>
+</html>

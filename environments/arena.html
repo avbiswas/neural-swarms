@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The adder arena</title>
+<!-- Both adder arenas in the Feed: each team's best so far, every entry over time (smaller is
+     better), and the clock. Drawn from what server.py shows after every entry and ruling. -->
+<style>
+  body { overflow: hidden; font-family: var(--mono); display: flex; flex-direction: column; padding: 18px 22px; }
+  #teams { display: flex; align-items: flex-start; gap: 14px 32px; }
+  .team .n { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text); }
+  .team .n i { width: 9px; height: 9px; border-radius: 2px; }
+  .team b { display: block; font: 600 44px/1.1 var(--sans); color: var(--paper); }
+  .team small { font-size: 11.5px; color: var(--muted); }
+  #clock { margin-left: auto; text-align: right; font-size: 12px; color: var(--muted); max-width: 34%; }
+  #clock b { display: block; font: 600 24px/1.3 var(--sans); color: var(--paper); font-variant-numeric: tabular-nums; }
+  #chart { flex: 1 1 60%; min-height: 160px; margin-top: 16px; position: relative; }
+  svg { display: block; width: 100%; height: 100%; overflow: visible; font: 11px var(--mono); }
+  .grid { stroke: var(--line); } .tick { fill: var(--faint); } .name { fill: var(--text); }
+  .best { fill: none; stroke-width: 2; }
+  .hit { fill: transparent; cursor: pointer; }
+  .pick { fill: none; stroke: var(--paper); stroke-width: 1.5; }
+  #entry { flex: none; height: 118px; overflow: auto; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 12px; line-height: 1.65; color: var(--muted); }
+  #entry h2 { margin: 0 0 4px; font: 500 12.5px var(--mono); color: var(--paper); }
+  .bad { color: var(--bad); } .ok { color: var(--ok); }
+  #key { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 8px; font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div id="teams"><span class="tick">waiting for the arena to open…</span></div>
+<div id="chart"></div>
+<div id="key"><span>● counts</span><span>○ below the accuracy bar</span><span>✕ rejected by the reviewer</span><span>smaller is better · click an entry to read it</span></div>
+<div id="entry"></div>
+<script>
+const $ = (id) => document.getElementById(id), esc = swarm.esc;
+let m = null, picked = null;       // picked: an entry's number (null: the latest)
+const seen = new Map();            // entry number -> when it landed on the board
+const counts = (e) => e.qualified && e.verdict !== "rejected";
+const color = (team) => swarm.agent(swarm.run.agents.find((a) => a.id.split("-")[0] === team)?.id).color;
+const best = (team, es) => es.filter((e) => e.team === team && counts(e)).sort((a, b) => a.size - b.size || a.n - b.n)[0];
+
+function draw() {
+  if (!m) return;
+  const left = Math.max(0, m.deadline - swarm.now) | 0;
+  const teams = m.teams.filter((t) => t !== "reviewer");
+  $("teams").innerHTML = teams.map((t) => { const b = best(t, m.entries), n = m.entries.filter((e) => e.team === t).length;
+    return `<div class="team"><div class="n"><i style="background:${color(t)}"></i>${esc(t)}</div><b>${b ? b.size : "–"}</b>
+      <small>${b ? `numbers · #${b.n} by ${esc(b.agent)}` : "nothing qualifies yet"} · ${n} ${n === 1 ? "entry" : "entries"}</small></div>`; }).join("") +
+    `<div id="clock">${m.result ? `<b>Time's up</b>${esc(m.result.replace(/^TIME'S UP\. /, "").replace(/ Stop working now\.$/, ""))}`
+      : `<b>${(left / 60) | 0}:${String(left % 60).padStart(2, "0")}</b>${left ? "left" : "submissions closed, waiting for the reviewer"}`}</div>`;
+  drawChart(teams); drawEntry();
+}
+
+function drawChart(teams) {
+  const box = $("chart"), W = box.clientWidth, H = box.clientHeight, L = 48, R = 96, T = 10, B = 24;
+  if (!m.entries.length) return (box.innerHTML = `<p class="tick" style="color:var(--faint);font-size:12px">No entries yet.</p>`);
+  const t0 = swarm.run.start, t1 = Math.max(Math.min(swarm.now, m.deadline), ...seen.values(), t0 + 60);
+  const sizes = m.entries.map((e) => e.size), lo = Math.log(Math.min(...sizes) * .85), hi = Math.log(Math.max(...sizes) * 1.15);
+  const x = (t) => L + (t - t0) / (t1 - t0) * (W - L - R), y = (n) => T + (1 - (Math.log(n) - lo) / (hi - lo)) * (H - T - B);
+  let s = "", at = Infinity;
+  const ticks = [1, 2, 5].flatMap((a) => [1, 10, 100, 1000, 10000, 100000].map((b) => a * b)).concat(sizes).sort((a, b) => a - b);
+  for (const v of new Set(ticks)) {
+    if (Math.log(v) < lo || Math.log(v) > hi || at - y(v) < 24) continue;
+    at = y(v);
+    s += `<line class="grid" x1="${L}" x2="${W - R}" y1="${at}" y2="${at}"/><text class="tick" x="${L - 8}" y="${at + 4}" text-anchor="end">${v}</text>`;
+  }
+  const step = [60, 120, 300, 600, 900, 1800, 3600].find((v) => (t1 - t0) / v <= 8) || 7200;
+  for (let t = 0; t <= t1 - t0; t += step) s += `<text class="tick" x="${x(t0 + t)}" y="${H - 4}" text-anchor="middle">${t / 60} min</text>`;
+  let ends = [];
+  for (const t of teams) {  // each team's best so far, as steps down
+    let d = "", b = null;
+    for (const e of m.entries.filter((e) => e.team === t && counts(e))) {
+      if (b && e.size >= b.size) continue;
+      d += b ? `H${x(seen.get(e.n))}V${y(e.size)}` : `M${x(seen.get(e.n))} ${y(e.size)}`;
+      b = e;
+    }
+    if (!b) continue;
+    s += `<path class="best" stroke="${color(t)}" d="${d}H${x(t1)}"/>`;
+    ends.push({ t, y: y(b.size), label: `${t} ${b.size}` });
+  }
+  ends.sort((a, b) => a.y - b.y).forEach((e, i) => { if (i) e.y = Math.max(e.y, ends[i - 1].y + 15); s += `<text class="name" x="${x(t1) + 8}" y="${e.y + 4}">${esc(e.label)}</text>`; });
+  const show = picked ?? m.entries.at(-1).n;
+  for (const e of m.entries) {
+    const cx = x(seen.get(e.n)), cy = y(e.size), c = color(e.team);
+    s += e.verdict === "rejected" ? `<path d="M${cx - 4} ${cy - 4}l8 8m0-8l-8 8" stroke="${c}" stroke-width="2"/>`
+      : `<circle cx="${cx}" cy="${cy}" r="5" fill="${e.qualified ? c : "var(--ink)"}" stroke="${e.qualified ? "var(--ink)" : c}" stroke-width="2"/>`;
+    if (e.n === show) s += `<circle class="pick" cx="${cx}" cy="${cy}" r="9"/>`;
+    s += `<circle class="hit" data-n="${e.n}" cx="${cx}" cy="${cy}" r="12"><title>#${e.n} by ${esc(e.agent)}: ${e.size} numbers, ${e.accuracy.toFixed(2)}%</title></circle>`;
+  }
+  box.innerHTML = `<svg>${s}</svg>`;
+  for (const c of box.querySelectorAll(".hit")) c.onclick = () => {
+    const n = +c.dataset.n, off = picked === n;
+    picked = off ? null : n; swarm.select(off ? null : m.entries.find((e) => e.n === n).agent); draw();
+  };
+}
+
+function drawEntry() {
+  const e = m.entries.find((x) => x.n === picked) || m.entries.at(-1);
+  if (!e) return ($("entry").innerHTML = "");
+  const verdict = !e.qualified ? `below ${m.qualify}%, doesn't count` : e.verdict === "rejected" ? `<span class="bad">✕ rejected</span>` : e.verdict ? `<span class="ok">✓ accepted</span>` : "qualifies";
+  $("entry").innerHTML = `<h2>${picked ? "" : "Latest: "}#${e.n} by ${esc(e.agent)} · ${e.size} numbers · ${e.accuracy.toFixed(2)}% right · ${verdict}</h2>
+    ${e.note ? `<div>“${esc(e.note)}”</div>` : ""}<div>${esc(e.reason || e.config || e.format || "")}</div>`;
+}
+
+addEventListener("resize", draw);
+swarm.on({
+  state(s, live, e) { m = s; for (const x of s.entries) if (!seen.has(x.n)) seen.set(x.n, e.ts); },
+  draw,
+});
+</script>
+</body>
+</html>

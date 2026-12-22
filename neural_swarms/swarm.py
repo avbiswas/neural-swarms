@@ -155,6 +155,12 @@ def launch(path, caps=None, text=None, project=None):
             str((path.parent / part).resolve()) if i and (path.parent / part).is_file() else part
             for i, part in enumerate(config.environment.command)]
         (run / "environment").mkdir()
+    page = frozen.pop("renderer")  # its own file, so the dashboard can serve it (and you can touch it up)
+    if frozen.pop("renderer_file"):
+        page = (path.parent / config.renderer_file).read_text()
+    frozen["renderer"] = bool(page)
+    if page:
+        (run / "renderer.html").write_text(page)
     menu = {t["id"]: t for t in frozen["templates"]}
     ids = [a.id for a in config.agents]
     for agent, spec in zip(config.agents, frozen["agents"]):
@@ -953,6 +959,9 @@ def agent_for(spec):
     return {"claude": ClaudeAgent, "codex": CodexAgent}.get(spec.get("adapter"), Agent)
 
 
+MAX_STATE = 256 * 1024  # characters of JSON an environment may show at a time
+
+
 class World:
     """The swarm's environment: one MCP server over stdio for the whole run, started by the
     harness outside every sandbox, so its state is out of the agents' reach.
@@ -961,6 +970,8 @@ class World:
     pass it on with `_meta["swarm/caller"]` set to that agent - the folder it came from, never
     what it says - and write the answer back. Plain MCP, plus two extras:
       - it may send `swarm/send {to, text}`: a message to an agent, from the world (it wakes them)
+      - it may send `swarm/state {state}`: what the world looks like now, for whoever is watching. It
+        goes in the event log, never to an agent, and the dashboard's Feed draws it (and replays it)
       - we send it `swarm/stopped {agent}` when an agent stops for good, so it doesn't wait on it
     It is started with `--dir <run>/environment` (its own folder) and `--agents a,b,c`."""
 
@@ -969,6 +980,7 @@ class World:
         self.folder, self.on_message = run / "environment", on_message
         self.pending, self.counter, self.proc, self.calls = {}, 0, None, set()
         self.last = time.time()  # when it last said or heard anything
+        self.state = None  # the last state it showed, as text
 
     async def open(self, agents, everyone):
         """everyone: a function giving the agents now in the run (spawned ones too), for the relay loop."""
@@ -1021,12 +1033,25 @@ class World:
                 elif message.get("method") == "swarm/send":
                     params = message.get("params") or {}
                     self.on_message(params.get("to"), str(params.get("text") or ""))
+                elif message.get("method") == "swarm/state":
+                    self.show((message.get("params") or {}).get("state"))
         finally:  # it stopped: nobody waits forever
             for answer in self.pending.values():
                 if not answer.done():
                     answer.set_result((None, {"code": -32000, "message": "the environment stopped"}))
             self.pending.clear()
             log(self.db, self.name, "environment_stopped", code=self.proc.returncode)
+
+    def show(self, state):
+        """Log what the world looks like now, if it changed."""
+        text = json.dumps(state)
+        if text == self.state:
+            return
+        self.state = text
+        if len(text) > MAX_STATE:  # every one is kept, so a huge one would swamp the log
+            log(self.db, self.name, "environment_state_refused", size=len(text), limit=MAX_STATE)
+        else:
+            log(self.db, self.name, "environment_state", state=state)
 
     def relay(self, agent):
         """Pass on what the agent's relay left in its folder."""
@@ -1721,6 +1746,8 @@ def describe(type_, data):
         return f"\033[1mdone ({data['stop']}) · {data.get('turns', 1)} turns · {data['tokens'] or 0:,} tokens\033[0m"
     if type_ == "agent_error":
         return f"\033[31merror: {data['error']}\033[0m"
+    if type_ == "environment_state_refused":
+        return f"\033[31m✗ its state is too big to show ({data['size']:,} characters, the limit is {data['limit']:,})\033[0m"
     if type_ == "project_changes":
         n = len(data["added"]) + len(data["modified"]) + len(data["deleted"])
         return f"\033[1m{n} files changed in {data['path']}\033[0m" + "".join(
