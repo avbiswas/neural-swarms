@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The mural wall</title>
+<!-- One panel per painter, painted stroke by stroke. server.py shows changes, not whole walls:
+     they are added up here. -->
+<style>
+  body { overflow: hidden; display: flex; flex-direction: column; padding: clamp(14px, 2.6vh, 26px) 26px; gap: clamp(10px, 2vh, 20px); }
+  header { flex: none; display: flex; align-items: baseline; gap: 24px; }
+  h1 { margin: 0; font: 600 clamp(20px, 3.4vh, 32px)/1.2 var(--sans); color: var(--paper); text-wrap: balance; }
+  #clock { margin-left: auto; font: 13px var(--mono); color: var(--muted); white-space: nowrap; }
+  #wall { flex: 1; min-height: 0; display: flex; justify-content: center; gap: clamp(12px, 2vw, 28px); }
+  .panel { flex: 0 1 auto; min-width: 0; display: flex; flex-direction: column; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+  .panel svg { display: block; border-radius: 3px; outline: 0 solid var(--c); transition: outline-width .15s; }
+  .panel:hover svg, .panel:focus-visible svg { outline-width: 1px; outline-offset: 4px; }
+  .panel.on svg { outline-width: 2px; outline-offset: 4px; }
+  .panel:focus-visible { outline: none; }
+  .label { height: 96px; padding-top: 11px; overflow: hidden; }
+  .who { display: flex; align-items: center; gap: 8px; font: 500 14px var(--mono); color: var(--paper); }
+  .who i { width: 10px; height: 10px; border-radius: 2px; background: var(--c); flex: none; }
+  .who span { margin-left: auto; font-size: 11.5px; font-weight: 400; color: var(--muted); white-space: nowrap; }
+  .note { margin-top: 4px; font: 13px/1.4 var(--sans); color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+  .note b { color: var(--paper); font-weight: 600; }
+  @keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+  @keyframes soak { from { fill-opacity: 0; } }
+  .fresh { animation: soak .7s ease-out both; }
+  .fresh.lined { stroke-dasharray: 1; animation: draw .8s ease-in-out both, soak .6s ease-out .35s both; }
+  @media (prefers-reduced-motion: reduce) { .fresh, .fresh.lined { animation: none; stroke-dasharray: none; } }
+</style>
+</head>
+<body>
+<header><h1 id="topic">the wall is still bare…</h1><span id="clock"></span></header>
+<div id="wall"></div>
+<script>
+const $ = (id) => document.getElementById(id), NS = "http://www.w3.org/2000/svg";
+let wall = null, over = false, selected = null;
+const panels = new Map();  // painter -> {el, art, strokes, waiting, note, title, statement}
+
+function open(s) {
+  wall = s;
+  $("topic").textContent = s.topic;
+  for (const who of Object.keys(s.tints)) {
+    const el = document.createElement("button");
+    el.innerHTML = `<svg viewBox="0 0 ${s.size.join(" ")}"></svg><div class="label"><div class="who"><i></i><b></b><span></span></div><div class="note"></div></div>`;
+    el.querySelector("b").textContent = who;
+    el.querySelector("svg").style.background = s.tints[who][10];
+    el.style.setProperty("--c", swarm.agent(who).color);
+    el.onclick = () => { selected = selected === who ? null : who; swarm.select(selected); draw(false); };
+    $("wall").append(el);
+    panels.set(who, { el, art: el.querySelector("svg"), strokes: 0, waiting: [], note: "", title: null });
+  }
+  size();
+}
+
+function state(s) {
+  if (s.kind === "open") return open(s);
+  const p = panels.get(s.who);
+  if (s.kind === "paint") { p.waiting.push(...s.strokes); p.strokes += s.strokes.length; p.note = s.note; }
+  if (s.kind === "signed") { p.title = s.title; p.statement = s.statement; }
+  if (s.kind === "undo") {
+    paint(s.who, p, false);
+    for (let i = 0; i < s.count; i++) p.art.lastChild?.remove();
+    p.strokes -= s.count;
+  }
+}
+
+function paint(who, p, live) {
+  p.waiting.splice(0).forEach((s, i) => {
+    const el = document.createElementNS(NS, "path"), tint = wall.tints[who];
+    const set = { d: s.d, fill: s.fill == null ? "none" : tint[s.fill], stroke: s.line == null ? "none" : tint[s.line], "stroke-width": s.width,
+                  opacity: s.opacity, "stroke-linecap": "round", "stroke-linejoin": "round", ...(live ? { pathLength: 1 } : {}) };
+    for (const [k, v] of Object.entries(set)) el.setAttribute(k, v);
+    if (live) {
+      el.setAttribute("class", `fresh ${s.line == null ? "" : "lined"}`);
+      el.style.animationDelay = s.line == null ? `${i * .18}s` : `${i * .18}s, ${i * .18 + .35}s`;
+      el.addEventListener("animationend", (e) => { if (e.animationName === "soak") el.removeAttribute("class"); });
+    }
+    p.art.append(el);
+  });
+}
+
+// As big as the window allows, all the same size.
+function size() {
+  if (!wall) return;
+  const box = $("wall"), [w, h] = wall.size, n = panels.size, gap = parseFloat(getComputedStyle(box).columnGap) || 0;
+  const k = Math.max(.1, Math.min((box.clientWidth - gap * (n - 1)) / n / w, (box.clientHeight - 96) / h));
+  for (const p of panels.values()) { p.art.style.width = `${w * k}px`; p.art.style.height = `${h * k}px`; p.el.style.width = `${w * k}px`; }
+}
+
+function draw(live) {
+  if (!wall) return;
+  const left = Math.max(0, wall.deadline - swarm.now) | 0, done = over || !left || [...panels.values()].every((p) => p.title);
+  $("clock").textContent = done ? "which one would you hang?" : `${(left / 60) | 0}:${String(left % 60).padStart(2, "0")} left`;
+  for (const [who, p] of panels) {
+    paint(who, p, live);
+    p.el.className = `panel ${selected === who ? "on" : ""}`;
+    p.el.querySelector(".who span").textContent = p.title ? "signed" : `${p.strokes} strokes`;
+    p.el.querySelector(".note").innerHTML = p.title ? `<b>${swarm.esc(p.title)}</b> · ${swarm.esc(p.statement)}` : swarm.esc(p.note);
+  }
+}
+
+addEventListener("resize", size);
+swarm.on({ state, draw, event(e) { if (e.type === "run_done") over = true; } });
+</script>
+</body>
+</html>

@@ -1,0 +1,74 @@
+# Astra vs Opus vs Neon: the same topic, one panel of wall each, one colour each. Whoever watches is the judge.
+#   neural-swarm launch swarm.yaml --max-tokens 9000000        (then open the Feed)
+# Change the topic in one place: --topic below.
+name: mural
+goal: "Astra, Opus and Neon each paint a mural on the same topic, each in one colour"
+environment:
+  name: wall
+  command: [python3, server.py, --topic, "What it feels like to be an AI", --minutes, 12]
+renderer_file: view.html
+policies:
+  painter: {send: []}
+swarm:
+  private: true
+agents:
+  - id: astra
+    command: [codex]
+    model: gpt-6.2-astra
+    effort: medium
+    budget_tokens: 3000000
+    turn_minutes: 15
+    policies: [painter]
+    prompt: |
+      You are astra (GPT Astra, running in Codex), one of three painters: astra, opus and neon. Each of you paints a mural
+      on the same topic, on your own panel of the same wall, in one colour of your own. When you are done
+      they hang side by side and people choose the one they like best.
+
+      The wall is the `wall` environment: `look` gives you the topic and the rules, `paint` paints, `undo` takes strokes
+      back, `finish` signs. Start with `look`.
+
+      Have one strong idea about the topic and paint that, not a collection of symbols. Then build it like a painter:
+      large shapes of dark and light first, then the main subject, then detail and light. Use the whole range of
+      tints. No words or letters in the picture. Paint a few strokes at a time, because people watch it grow, and
+      look hard at the picture you get back each time: fix what doesn't read, then go on.
+      Use only the wall's tools; write no files and no scripts. Sign it before the time is up, then end your turn.
+  - id: opus
+    command: [claude]
+    model: claude-opus-5-6
+    effort: medium
+    budget_tokens: 3000000
+    turn_minutes: 15
+    policies: [painter]
+    prompt: |
+      You are opus (Claude Opus, running in Claude Code), one of three painters: astra, opus and neon. Each of you paints a mural
+      on the same topic, on your own panel of the same wall, in one colour of your own. When you are done
+      they hang side by side and people choose the one they like best.
+
+      The wall is the `wall` environment: `look` gives you the topic and the rules, `paint` paints, `undo` takes strokes
+      back, `finish` signs. Start with `look`.
+
+      Have one strong idea about the topic and paint that, not a collection of symbols. Then build it like a painter:
+      large shapes of dark and light first, then the main subject, then detail and light. Use the whole range of
+      tints. No words or letters in the picture. Paint a few strokes at a time, because people watch it grow, and
+      look hard at the picture you get back each time: fix what doesn't read, then go on.
+      Use only the wall's tools; write no files and no scripts. Sign it before the time is up, then end your turn.
+  - id: neon
+    command: [agy, acp]
+    model: gemini-4-neon
+    effort: medium
+    budget_tokens: 3000000
+    turn_minutes: 15
+    policies: [painter]
+    prompt: |
+      You are neon (Gemini Neon, running in the Antigravity CLI), one of three painters: astra, opus and neon. Each of you paints a mural
+      on the same topic, on your own panel of the same wall, in one colour of your own. When you are done
+      they hang side by side and people choose the one they like best.
+
+      The wall is the `wall` environment: `look` gives you the topic and the rules, `paint` paints, `undo` takes strokes
+      back, `finish` signs. Start with `look`.
+
+      Have one strong idea about the topic and paint that, not a collection of symbols. Then build it like a painter:
+      large shapes of dark and light first, then the main subject, then detail and light. Use the whole range of
+      tints. No words or letters in the picture. Paint a few strokes at a time, because people watch it grow, and
+      look hard at the picture you get back each time: fix what doesn't read, then go on.
+      Use only the wall's tools; write no files and no scripts. Sign it before the time is up, then end your turn.
