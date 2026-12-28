@@ -11,6 +11,7 @@ HTTP server, and Server-Sent Events for the live stream.
   /api/runs/<id>/renderer          the page the Feed draws the run with: the swarm's own, or ours
                                    (web/renderer.html; ?default asks for it), with web/bridge.js put in
   POST /api/runs/<id>/send         queue a steering message for a running agent
+  POST /api/runs/<id>/resume       resume a finished run by messaging one or more agents
 """
 
 import json
@@ -26,7 +27,7 @@ from . import swarm as swarm_mod
 from .home import RUNS
 
 PAGE = Path(__file__).resolve().parent / "web" / "index.html"
-PRIVATE = ("homes", "settings", ".operator")  # internal folders: homes, sandbox settings, operator queue
+PRIVATE = ("homes", "settings", ".operator", ".resuming")  # internal folders/markers
 ASSETS = {"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
 # A renderer is written by an agent and shows what agents said, so it gets no trust: an origin of
 # its own (it can't read this server's pages) and no network. It only hears what the Feed posts to it.
@@ -49,11 +50,21 @@ def run_info(run_id):
             "agents": len(swarm.get("agents", [])), "started": run.stat().st_mtime, "state": "waiting"}
     db = read_db(run_id)
     if db:
-        types = [t for (t,) in db.execute("select type from events")]
-        finished = types.count("agent_done") + types.count("agent_error")
-        info["state"] = "finished" if "run_done" in types else f"running {finished}/{info['agents']}"
-        first = db.execute("select ts from events order by id limit 1").fetchone()
-        info["started"] = first[0] if first else info["started"]
+        try:
+            if (run / ".resuming").exists():
+                info["state"] = "resuming"
+            elif swarm_mod.run_finished(db):
+                info["state"] = "finished"
+            else:
+                since = db.execute(
+                    "select coalesce(max(id), 0) from events where type in ('run_start', 'run_resumed')").fetchone()[0]
+                types = [t for (t,) in db.execute("select type from events where id >= ?", (since,))]
+                finished = types.count("agent_done") + types.count("agent_error")
+                info["state"] = f"running {finished}/{info['agents']}"
+            first = db.execute("select ts from events order by id limit 1").fetchone()
+            info["started"] = first[0] if first else info["started"]
+        finally:
+            db.close()
     return info
 
 
@@ -163,6 +174,39 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as bad:
                     return self.send(json.dumps({"error": str(bad)}), status=400)
                 return self.send(json.dumps({"ok": True, "id": client_id}))
+            if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "resume":
+                run_id = parts[2]
+                if not (RUNS / run_id).is_dir() or "/" in run_id or run_id.startswith("."):
+                    return self.send('{"error": "no such run"}', status=404)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    return self.send('{"error": "bad Content-Length"}', status=400)
+                if length <= 0 or length > MAX_STEER:
+                    return self.send('{"error": "invalid body size"}', status=400)
+                try:
+                    body = json.loads(self.rfile.read(length))
+                except ValueError:
+                    return self.send('{"error": "invalid JSON"}', status=400)
+                if not isinstance(body, dict):
+                    return self.send('{"error": "invalid body"}', status=400)
+                pairs = []
+                if isinstance(body.get("messages"), list):
+                    for item in body["messages"]:
+                        if not isinstance(item, dict) or not isinstance(item.get("to"), str):
+                            return self.send('{"error": "each message needs to and text"}', status=400)
+                        pairs.append((item["to"], item.get("text") or ""))
+                elif isinstance(body.get("to"), str):
+                    pairs.append((body["to"], body.get("text") or ""))
+                else:
+                    return self.send('{"error": "missing to or messages"}', status=400)
+                try:
+                    add_budget = int(body.get("add_budget") or 0)
+                    client_ids, _ = swarm_mod.resume(run_id, pairs, sender=body.get("from") or "user",
+                                                     add_budget=add_budget)
+                except ValueError as bad:
+                    return self.send(json.dumps({"error": str(bad)}), status=400)
+                return self.send(json.dumps({"ok": True, "ids": client_ids}))
             self.send('{"error": "not found"}', status=404)
         except (BrokenPipeError, ConnectionResetError):
             pass

@@ -103,6 +103,14 @@ function onEvent(e) {
     return touch();
   }
   if (e.type === "run_done") { S.end = e.ts; S.final = e.stopped ? "stopped" : "finished"; drawAgentBar(); return touch(); }
+  if (e.type === "run_resumed") {
+    S.end = null; S.final = null;
+    for (const a of Object.values(S.agents)) {
+      if (a.state === "done" || a.state === "never started") { a.state = "dormant"; a.end = null; a.now = "asleep · resumable"; }
+    }
+    drawAgentBar();
+    return touch();
+  }
   if (e.type === "swarm_budget_exhausted") { S.cut = e.ts; return touch(); }
   if (e.type === "swarm_budget_warning") { S.warned = e.ts; return touch(); }
 
@@ -909,8 +917,8 @@ function showAgent(name, at) {
     <div class="transcript" id="transcript"></div>
     <form class="steer-bar" id="steer-form" hidden>
       <input class="steer-input" id="steer-input" type="text" placeholder="Send a steering message to ${esc(name)}…" autocomplete="off">
-      <label class="steer-opt" title="Cancel current turn if busy and deliver immediately"><input type="checkbox" id="steer-interrupt">interrupt</label>
-      <button class="steer-send" type="submit">Send</button>
+      <label class="steer-opt" id="steer-opt" title="Cancel current turn if busy and deliver immediately"><input type="checkbox" id="steer-interrupt">interrupt</label>
+      <button class="steer-send" id="steer-send" type="submit">Send</button>
       <div class="steer-err" id="steer-err" hidden></div>
     </form>
     <button class="follow" id="follow" hidden>follow live ↓</button></div>`;
@@ -923,10 +931,11 @@ function showAgent(name, at) {
     if (!text) return;
     err.hidden = true;
     input.disabled = true;
+    const resuming = Boolean(S.final);
     try {
-      const res = await fetch(`/api/runs/${enc(S.runId)}/send`, {
+      const res = await fetch(`/api/runs/${enc(S.runId)}/${resuming ? "resume" : "send"}`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ to: name, text, interrupt: $("steer-interrupt").checked }),
+        body: JSON.stringify(resuming ? { to: name, text } : { to: name, text, interrupt: $("steer-interrupt").checked }),
       });
       const body = await res.json();
       if (!res.ok) throw new Error(body.error || "failed to send");
@@ -955,7 +964,13 @@ function drawAgentBar() {
   $("ag-state").className = `state ${a.state}`; $("ag-state").textContent = a.state;
   $("ag-tokens").innerHTML = `tokens ${bar(a.tokens, a.budget, a.color, 20)}`;
   $("ag-tools").textContent = `${a.tools} tool calls${a.failed ? ` · ${a.failed} failed` : ""}`;
-  if ($("steer-form")) $("steer-form").hidden = Boolean(S.final) || ["done", "error", "never started"].includes(a.state);
+  if ($("steer-form")) {
+    const resuming = Boolean(S.final);
+    $("steer-form").hidden = !resuming && ["done", "error", "never started"].includes(a.state);
+    $("steer-opt").hidden = resuming;
+    $("steer-send").textContent = resuming ? "Resume" : "Send";
+    $("steer-input").placeholder = resuming ? `Resume ${a.name} with a message…` : `Send a steering message to ${a.name}…`;
+  }
 }
 
 function appendEvent(ctx, e, replay = false) {

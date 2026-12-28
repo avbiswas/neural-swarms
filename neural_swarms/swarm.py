@@ -8,6 +8,7 @@
   neural-swarm wait <id> [--timeout 240]  wait for it to finish, then print what happened (--json for agents)
   neural-swarm watch <id>                 stream what every agent is doing
   neural-swarm send <id> <agent> <text>   send a steering message to a running agent (--interrupt, --wait)
+  neural-swarm resume <id> <agent> <text> resume a finished swarm by messaging one or more agents (--wait)
   neural-swarm ls                         every run and how it's doing
   neural-swarm stop <id>                  stop a run
   neural-swarm up | down                 the supervisor + web view at http://localhost:8642 (launch starts it for you)
@@ -100,6 +101,14 @@ def open_db(run_id):
 def log(db, agent, type_, **data):
     db.execute("insert into events (ts, agent, type, data) values (?, ?, ?, ?)",
                (time.time(), agent, type_, json.dumps(data)))
+
+
+def run_finished(db):
+    """True when the most recent run lifecycle event in events.db is run_done."""
+    row = db.execute(
+        "select type from events where type in ('run_start', 'run_resumed', 'run_done') order by id desc limit 1"
+    ).fetchone()
+    return bool(row and row[0] == "run_done")
 
 
 # ---------------------------------------------------------------- launch
@@ -418,7 +427,7 @@ def supervise(url, running):
                 run_id = json.loads(claimed.read_text())["id"]
             except (FileNotFoundError, ValueError, KeyError):
                 continue
-            out = open(RUNS / run_id / "harness.log", "w")  # noqa: SIM115 - the harness keeps it
+            out = open(RUNS / run_id / "harness.log", "a")  # noqa: SIM115 - the harness keeps it
             running[run_id] = subprocess.Popen(
                 [sys.executable, "-m", "neural_swarms.swarm", "run", run_id],
                 stdout=out, stderr=out, stdin=subprocess.DEVNULL,
@@ -522,15 +531,18 @@ class Agent:
         self.world = None  # the environment's name, if the swarm has one (set by the PostOffice)
         self.relay = self.folder / ".environment"  # its relay (envlink.py) passes requests through here
         (run / "logs").mkdir(exist_ok=True)
-        self.stderr = open(run / "logs" / f"{self.id}.stderr", "w")  # noqa: SIM115 - the agent's own complaints
+        self.stderr = open(run / "logs" / f"{self.id}.stderr", "a")  # noqa: SIM115 - the agent's own complaints
         self.pending = {}  # request id -> future
         self.next_id = 0
         self.line = ""  # text that hasn't reached a newline yet
         self.tokens = 0
+        self._replaying = False  # True while ACP session/load replays prior history
         # the post office's view of it
         self.state = "starting"  # or dormant (not started yet) -> idle <-> busy, and finally done or failed
         self.inbox = []  # delivered, not yet shown to the agent
         self.turns = 0
+        self.run_turns = 0  # turns in this activation (checked against max_turns on resume)
+        self.saved_session = None  # session id from an earlier activation, for resume
         self.handling = []  # requests (expect_reply) shown to it and not yet settled: it owes replies
         self.may_reply = {}  # message id -> sender: what it may answer this turn, each once
         self.sends = 0  # messages sent in this turn
@@ -552,7 +564,7 @@ class Agent:
         self.templates = []  # what it may create agents from (spawn_agent is offered only if any)
         self.on_tokens = lambda: None  # the post office checks the budget on every update
 
-    async def open(self):
+    async def open(self, resume_session=None):
         command = [arg.replace("{model}", self.spec["model"]) for arg in self.spec["command"]]
         kind = self.spec.get("adapter") or adapter_of(self.spec["command"])  # recorded at setup (command[0] may be
         # the sandbox by now); a run frozen before that was recorded has only neural-code's plain command
@@ -585,12 +597,33 @@ class Agent:
             "--status", str(self.status)] + (["--templates", ",".join(self.templates)] if self.templates else [])}
         servers = [mailbox] + ([{"name": self.world, "command": sys.executable, "env": [], "args": self.world_args()}]
                                if self.world else [])
-        session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": servers})
-        self.session = session["sessionId"]
-        if kind in (*ACP, "agy"):  # never run some other model than the one asked for
-            for method, params in session_settings(kind, session, self.spec["model"], self.spec.get("effort"),
-                                                   fenced=self.fenced()):
-                await self.request(method, params)
+        resumed = False
+        caps = (started or {}).get("agentCapabilities") or {}
+        if resume_session and (caps.get("loadSession") or caps.get("load_session")):
+            self._replaying = True
+            try:
+                loaded = await self.request("session/load", {
+                    "sessionId": resume_session, "cwd": str(self.cwd), "mcpServers": servers})
+                self.session = (loaded or {}).get("sessionId") or resume_session
+                resumed = True
+                if kind in (*ACP, "agy") and isinstance(loaded, dict) and loaded.get("configOptions"):
+                    for method, params in session_settings(
+                            kind, {"sessionId": self.session, **loaded},
+                            self.spec["model"], self.spec.get("effort"), fenced=self.fenced()):
+                        await self.request(method, params)
+            except Exception:  # noqa: BLE001 - session gone or load unsupported: fall back to a new session
+                resumed = False
+            finally:
+                self._replaying = False
+                self.line = ""  # discard any partial chunk from history replay
+        if not resumed:
+            session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": servers})
+            self.session = session["sessionId"]
+            if kind in (*ACP, "agy"):  # never run some other model than the one asked for
+                for method, params in session_settings(kind, session, self.spec["model"], self.spec.get("effort"),
+                                                       fenced=self.fenced()):
+                    await self.request(method, params)
+        return resumed
 
     def fenced(self):
         """Is an OS sandbox of ours around it? A run frozen before this was recorded was sandboxed."""
@@ -648,6 +681,8 @@ class Agent:
                 await asyncio.wait_for(self.proc.wait(), 5)
             except TimeoutError:
                 self.proc.kill()
+        if getattr(self, "stderr", None):
+            self.stderr.close()
 
     def send(self, message):
         self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
@@ -691,6 +726,8 @@ class Agent:
                 self.send({"id": message["id"], "result": result})
 
     def on_update(self, update):
+        if getattr(self, "_replaying", False):
+            return
         kind = update["sessionUpdate"]
         if kind == "agent_message_chunk":
             # Agents may send a word at a time. Log whole lines, so agents
@@ -753,11 +790,15 @@ class ClaudeAgent(Agent):
     (--permission-prompt-tool), which answers from the agent's grants. Usage comes with every
     model call, so the budget holds mid-turn, and the result says what the turn cost."""
 
-    async def open(self):
-        self.kind, self.session, self.started, self.seen = "claude", str(uuid.uuid4()), False, set()
-        self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+    async def open(self, resume_session=None):
+        self.kind = "claude"
+        self.session = resume_session or str(uuid.uuid4())
+        self.started = bool(resume_session)
+        self.seen = set()
+        if not self.usage:
+            self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
         self.decisions = self.folder / ".permissions.jsonl"  # the mailbox's approve answers, to log
-        self.decided = 0
+        self.decided = len(self.decisions.read_text().splitlines()) if self.decisions.exists() else 0
         roots = write_roots(self.run, self.id, self.grants.get("write", []), self.spec.get("cwd"))
         mailbox = {"command": sys.executable, "args": [
             str(HERE / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
@@ -768,6 +809,7 @@ class ClaudeAgent(Agent):
         if self.world:
             servers[self.world] = {"command": sys.executable, "args": self.world_args()}
         self.mcp = json.dumps({"mcpServers": servers})
+        return bool(resume_session)
 
     async def prompt(self, text):
         args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -893,6 +935,8 @@ class ClaudeAgent(Agent):
     async def close(self):
         if getattr(self, "proc", None) and self.proc.returncode is None:
             self.proc.kill()
+        if getattr(self, "stderr", None):
+            self.stderr.close()
 
 
 class CodexAgent(ClaudeAgent):
@@ -904,14 +948,15 @@ class CodexAgent(ClaudeAgent):
     hooks come along: only the swarm's mailbox. Usage arrives at the end of each turn; on a
     subscription it costs no money."""
 
-    async def open(self):
-        await super().open()
-        self.kind, self.session = "codex", None
+    async def open(self, resume_session=None):
+        await super().open(resume_session=resume_session)
+        self.kind, self.session = "codex", resume_session
         self.mailbox = []  # the mailbox, and the environment's relay if there is one
         for name, server in json.loads(self.mcp)["mcpServers"].items():
             self.mailbox += ["-c", f"mcp_servers.{name}.command={json.dumps(server['command'])}",
                              "-c", f"mcp_servers.{name}.args={json.dumps(server['args'])}",
                              "-c", f"mcp_servers.{name}.default_tools_approval_mode=\"approve\""]
+        return bool(resume_session)
 
     async def prompt(self, text):
         # Inside our sandbox Codex runs with none of its own (they can't nest); with no sandbox of
@@ -1149,8 +1194,9 @@ class PostOffice:
     session, until their first message.
     """
 
-    def __init__(self, run, swarm, db, price_list=None):
+    def __init__(self, run, swarm, db, price_list=None, resuming=False, add_budget=0):
         self.db, self.folder, self.price_list = db, run, price_list or {}
+        self.resuming = resuming
         self.policies = swarm.get("policies") or {}
         self.templates = {t["id"]: t for t in swarm.get("templates") or []}
         self.shared = (swarm.get("swarm") or {}).get("shared") or []
@@ -1161,6 +1207,7 @@ class PostOffice:
         self.env_name = world["name"] if world else None
         self.world = World(world, run, db, self.from_world) if world else None
         team = [spec["id"] for spec in swarm["agents"]]
+        self._base_agents = list(team)
         self.agents = {spec["id"]: agent_for(spec)(spec, run, db, team) for spec in swarm["agents"]}
         everyone = {i: {"send": [t for t in team if t != i], "write": []} for i in team}
         self.grants = swarm["grants"] if "grants" in swarm else everyone  # runs from before policies: everyone
@@ -1175,6 +1222,95 @@ class PostOffice:
         self.warned = self.halted = False  # the whole swarm: 80% used / out of budget
         self.changed = asyncio.Event()
         self.turns = set()  # running turn tasks
+        if resuming:
+            self.restore_state(add_budget=add_budget)
+
+    def restore_state(self, add_budget=0):
+        """Restore saved sessions, usage, budgets, and spawned agents from state.json for a resumed run."""
+        path = self.folder / "state.json"
+        saved = json.loads(path.read_text()) if path.exists() else {}
+        if saved.get("grants"):
+            self.grants = saved["grants"]
+        saved_agents = saved.get("agents") or {}
+        for aid, st in saved_agents.items():
+            if aid not in self.agents and st.get("spec"):
+                spec = st["spec"]
+                child = agent_for(spec)(spec, self.folder, self.db, list(self.agents) + [aid])
+                child.depth = st.get("depth", 0)
+                self.agents[aid] = child
+        team = list(self.agents)
+        for aid, agent in self.agents.items():
+            agent.team = list(team)
+            self.enrol(agent)
+            agent.state = "dormant"  # lazy wake: only agents that get a message start
+            st = saved_agents.get(aid) or {}
+            agent.saved_session = st.get("session")
+            agent.turns = int(st.get("turns") or 0)
+            agent.usage = dict(st.get("usage") or {})
+            agent._prior_usage = {k: int(agent.usage.get(k) or 0) for k in agent._prior_usage}
+            agent.tokens = (agent.usage.get("prompt_tokens", 0) + agent.usage.get("completion_tokens", 0)
+                            if agent.usage else int(st.get("tokens") or 0))
+            agent.cost = float(st.get("cost") or 0.0)
+            if st.get("budget") is not None:
+                agent.budget = int(st["budget"])
+            agent.spawned = int(st.get("spawned") or 0)
+            agent.children = list(st.get("children") or [])
+            agent.warned = bool(st.get("warned"))
+            agent.exhausted = bool(st.get("exhausted"))
+        if saved.get("budget") is not None:
+            self.budget = int(saved["budget"])
+        self.warned = bool(saved.get("warned"))
+        self.halted = bool(saved.get("halted"))
+        if add_budget > 0:
+            self.budget += add_budget
+            self.halted = False
+            self.warned = bool(self.budget and self.spent() >= 0.8 * self.budget)
+            for agent in self.agents.values():
+                if agent.exhausted or (agent.budget and agent.tokens >= agent.budget):
+                    agent.budget += add_budget
+                    agent.exhausted = False
+                    agent.warned = bool(agent.budget and agent.tokens >= 0.8 * agent.budget)
+
+    def save_state(self):
+        """Persist session ids, usage, budgets, and spawned agents so the swarm can be resumed later."""
+        base = set(self._base_agents)
+        agents = {}
+        for aid, a in self.agents.items():
+            entry = {
+                "session": getattr(a, "session", None) or a.saved_session,
+                "turns": a.turns, "tokens": a.tokens, "usage": a.usage, "cost": round(a.cost, 6),
+                "budget": a.budget, "spawned": a.spawned, "children": a.children,
+                "warned": a.warned, "exhausted": a.exhausted, "state": a.state,
+            }
+            if aid not in base:
+                entry["spec"] = a.spec
+                entry["depth"] = a.depth
+            agents[aid] = entry
+        data = {"agents": agents, "grants": self.grants, "budget": self.budget,
+                "warned": self.warned, "halted": self.halted}
+        path = self.folder / "state.json"
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(data, indent=2))
+        temp.replace(path)
+
+    def resume_recap(self, agent):
+        """Compact recap of an agent's earlier run from events.db, if native session resume isn't available."""
+        rows = self.db.execute(
+            "select type, data from events where agent = ? and type in ('text', 'message', 'steer') order by id desc limit 40",
+            (agent.id,)).fetchall()
+        if not rows:
+            return ""
+        lines = ["## Prior run recap (session could not be loaded natively; recent context from earlier turns)", ""]
+        for kind, raw in reversed(rows):
+            d = json.loads(raw)
+            if kind == "text" and d.get("text", "").strip():
+                lines.append(d["text"])
+            elif kind == "message":
+                lines.append(f"[sent to {d.get('to')}]: {d.get('text', '')[:300]}")
+            elif kind == "steer":
+                lines.append(f"[from {d.get('sender', 'user')}]: {d.get('text', '')[:300]}")
+        text = "\n".join(lines)
+        return text[-4000:] if len(text) > 4000 else text
 
     def enrol(self, agent):
         agent.price = self.price_list.get(agent.spec["model"])
@@ -1266,6 +1402,7 @@ class PostOffice:
         self.enrol(child)
         log(self.db, parent.id, "agent_spawned", child=name, template=template["id"], model=template["model"],
             budget=cost, parent_budget=parent.budget, task=task)
+        self.save_state()
         self.publish()
         # The task is an ordinary request from the creator: it starts the child, and the
         # creator is guaranteed an answer (a reply, a receipt, or a failure).
@@ -1551,12 +1688,14 @@ class PostOffice:
     def start_turn(self, agent, text, batch):
         agent.state, agent.sends = "busy", 0
         agent.turns += 1
+        agent.run_turns += 1
         # Requests it still owes from earlier turns stay answerable: it may have asked
         # someone else first (A asks B, B asks C, C answers, B answers A).
         agent.handling = [r for r in agent.handling if r in self.requests] + [
             m["id"] for m in batch if m["kind"] == "message" and m["expect_reply"]]
         agent.may_reply = {r: self.requests[r][0] for r in agent.handling if r in self.requests}
         agent.may_reply |= {m["id"]: m["from"] for m in batch if m["kind"] == "message"}
+        self.save_state()
         self.publish()
         log(self.db, agent.id, "turn_start", turn=agent.turns,
             messages=[m["id"] for m in batch if m["id"]], notices=[m["request"] for m in batch if not m["id"]])
@@ -1598,6 +1737,7 @@ class PostOffice:
         agent.may_reply = {}  # notes are answerable in the turn they're seen; owed requests carry over
         if agent.state == "failed":
             agent.handling = []
+        self.save_state()
         self.changed.set()
 
     def fail(self, agent, why):
@@ -1644,7 +1784,8 @@ class PostOffice:
                     if agent.state != "failed":
                         self.fail(agent, why)
                 return
-        await asyncio.gather(*(open_one(a) for a in self.agents.values() if a.id in self.start))
+        if not self.resuming:
+            await asyncio.gather(*(open_one(a) for a in self.agents.values() if a.id in self.start))
         while True:
             self.collect_operator()
             for agent in list(self.agents.values()):
@@ -1660,7 +1801,7 @@ class PostOffice:
                     task.add_done_callback(self.turns.discard)
                 if agent.state == "idle" and any(m["wake"] for m in agent.inbox):
                     limit = agent.spec.get("max_turns") or MAX_TURNS
-                    if agent.turns >= limit:
+                    if agent.run_turns >= limit:
                         self.fail(agent, f"reached {limit} turns")
                         continue
                     batch, agent.inbox = agent.inbox, []
@@ -1682,11 +1823,20 @@ class PostOffice:
                 pass
 
     async def first_wake(self, agent, batch):
-        """A dormant agent's first mail: start it, and give it its role and the mail together."""
-        log(self.db, agent.id, "agent_start", model=agent.spec["model"], command=agent.spec["command"])
+        """A dormant agent's first mail: start (or resume) it, and give it the mail."""
+        resuming_agent = bool(agent.saved_session) or (self.resuming and agent.turns > 0)
+        log(self.db, agent.id, "agent_start", model=agent.spec["model"], command=agent.spec["command"],
+            resumed=resuming_agent)
         try:
-            await asyncio.wait_for(agent.open(), STARTUP_TIMEOUT)
-            self.start_turn(agent, agent.spec["prompt"] + "\n\n" + self.wake_text(agent, batch), batch)
+            resumed = await asyncio.wait_for(agent.open(resume_session=agent.saved_session), STARTUP_TIMEOUT)
+            if resumed:
+                prompt = self.wake_text(agent, batch)
+            elif resuming_agent:
+                recap = self.resume_recap(agent)
+                prompt = agent.spec["prompt"] + (f"\n\n{recap}" if recap else "") + "\n\n" + self.wake_text(agent, batch)
+            else:
+                prompt = agent.spec["prompt"] + "\n\n" + self.wake_text(agent, batch)
+            self.start_turn(agent, prompt, batch)
         except Exception as failure:  # noqa: BLE001 - whatever breaks, it must not stay "starting"
             agent.inbox = batch + agent.inbox
             self.fail(agent, f"didn't start: {type(failure).__name__}: {failure}")
@@ -1699,7 +1849,7 @@ class PostOffice:
         for task in self.turns:
             task.cancel()
         for agent in list(self.agents.values()):
-            if agent.state == "dormant":
+            if agent.state == "dormant" and agent.turns == 0:
                 log(self.db, agent.id, "agent_done", stop="never started", turns=0, tokens=0)
                 agent.state = "done"
             elif agent.state != "failed":
@@ -1709,6 +1859,7 @@ class PostOffice:
             await agent.close()
         if self.world:
             await self.world.close()
+        self.save_state()
         self.publish()
 
 
@@ -1716,43 +1867,62 @@ async def run_swarm(run_id):
     run = RUNS / run_id
     swarm = json.loads((run / "swarm.json").read_text())
     db = open_db(run_id)
-    (run / "harness.pid").write_text(str(os.getpid()))
-    log(db, None, "run_start", name=swarm["name"], goal=swarm["goal"],
-        agents=[a["id"] for a in swarm["agents"]])
-    bare = [a["id"] for a in swarm["agents"] if a.get("adapter") in SANDBOXED and "sandbox" in a and not a["sandbox"]]
-    if bare:  # Claude Code or Codex agents with no OS sandbox around them (Windows, or Linux without bwrap)
-        from .sandbox import warning
-
-        log(db, None, "no_sandbox", agents=bare, reason=warning())
-
-    price_list = prices({a["model"] for a in swarm["agents"] if a.get("adapter") not in SANDBOXED})
-    log(db, None, "prices", models=price_list)
-    office = PostOffice(run, swarm, db, price_list)
-    main = asyncio.create_task(office.run())
-    try:  # `neural-swarm stop`. Windows has no signal handlers in asyncio: there, stop ends the process outright
-        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main.cancel)
-    except (NotImplementedError, AttributeError):
-        pass
-    stopped = False
+    marker = run / ".resuming"
+    resuming = marker.exists() or run_finished(db)
+    add_budget = 0
+    if marker.exists():
+        try:
+            add_budget = int(json.loads(marker.read_text()).get("add_budget") or 0)
+        except (OSError, ValueError):
+            add_budget = 0
+    pid_file = run / "harness.pid"
+    pid_file.write_text(str(os.getpid()))
     try:
-        await main
-    except asyncio.CancelledError:
-        stopped = True
-    await office.close()
-    for agent in office.agents.values():  # anything still alive after a stop
-        if getattr(agent, "proc", None) and agent.proc.returncode is None:
-            agent.proc.kill()
-    spent = sum(a.cost for a in office.agents.values())
-    if (run / "project.json").exists():  # what the swarm changed in the user's folder
-        before = json.loads((run / "project.json").read_text())
-        after = manifest(Path(before["path"]))
-        old = before["before"]
-        log(db, None, "project_changes", path=before["path"],
-            added=sorted(set(after) - set(old)), deleted=sorted(set(old) - set(after)),
-            modified=sorted(f for f in set(old) & set(after) if old[f] != after[f]))
-    outcome = "stopped" if stopped else "out of budget" if office.halted else "quiescent"
-    log(db, None, "run_done", stopped=stopped, outcome=outcome,
-        tokens=sum(a.tokens for a in office.agents.values()), cost=round(spent, 6))
+        if resuming:
+            row = db.execute("select data from events where type = 'prices' order by id desc limit 1").fetchone()
+            price_list = (json.loads(row[0]).get("models") if row else None) or prices(
+                {a["model"] for a in swarm["agents"] if a.get("adapter") not in SANDBOXED})
+            log(db, None, "run_resumed", add_budget=add_budget)
+            marker.unlink(missing_ok=True)  # run_resumed is logged: views no longer see the old run_done
+        else:
+            log(db, None, "run_start", name=swarm["name"], goal=swarm["goal"],
+                agents=[a["id"] for a in swarm["agents"]])
+            bare = [a["id"] for a in swarm["agents"] if a.get("adapter") in SANDBOXED and "sandbox" in a and not a["sandbox"]]
+            if bare:  # Claude Code or Codex agents with no OS sandbox around them (Windows, or Linux without bwrap)
+                from .sandbox import warning
+
+                log(db, None, "no_sandbox", agents=bare, reason=warning())
+            price_list = prices({a["model"] for a in swarm["agents"] if a.get("adapter") not in SANDBOXED})
+            log(db, None, "prices", models=price_list)
+        office = PostOffice(run, swarm, db, price_list, resuming=resuming, add_budget=add_budget)
+        main = asyncio.create_task(office.run())
+        try:  # `neural-swarm stop`. Windows has no signal handlers in asyncio: there, stop ends the process outright
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main.cancel)
+        except (NotImplementedError, AttributeError):
+            pass
+        stopped = False
+        try:
+            await main
+        except asyncio.CancelledError:
+            stopped = True
+        await office.close()
+        for agent in office.agents.values():  # anything still alive after a stop
+            if getattr(agent, "proc", None) and agent.proc.returncode is None:
+                agent.proc.kill()
+        spent = sum(a.cost for a in office.agents.values())
+        if (run / "project.json").exists():  # what the swarm changed in the user's folder
+            before = json.loads((run / "project.json").read_text())
+            after = manifest(Path(before["path"]))
+            old = before["before"]
+            log(db, None, "project_changes", path=before["path"],
+                added=sorted(set(after) - set(old)), deleted=sorted(set(old) - set(after)),
+                modified=sorted(f for f in set(old) & set(after) if old[f] != after[f]))
+        outcome = "stopped" if stopped else "out of budget" if office.halted else "quiescent"
+        log(db, None, "run_done", stopped=stopped, outcome=outcome,
+            tokens=sum(a.tokens for a in office.agents.values()), cost=round(spent, 6))
+    finally:
+        pid_file.unlink(missing_ok=True)
+        db.close()
 
 
 # ---------------------------------------------------------------- views
@@ -1797,7 +1967,7 @@ def watch(run_id, agent=None):
             tag = f"\033[1;{color.get(who, 37)}m[{who or 'harness'}]\033[0m"
             for part in line.split("\n"):
                 print(f"{tag} {part}", flush=True)
-            if type_ == "run_done":
+            if type_ == "run_done" and not events_after(db, last) and not (RUNS / run_id / ".resuming").exists():
                 return
         time.sleep(0.3)
 
@@ -1806,8 +1976,12 @@ def describe(type_, data):
     """One event as text for a terminal. None: not worth a line."""
     if type_ == "run_start":
         return f"{data['name']}: {len(data['agents'])} agents · {data['goal']}"
+    if type_ == "run_resumed":
+        extra = f" · +{data['add_budget']:,} tokens" if data.get("add_budget") else ""
+        return f"\033[1;35m▶ resumed{extra}\033[0m"
     if type_ == "agent_start":
-        return f"\033[2mstarted · {data['model']}\033[0m"
+        tag = "resumed" if data.get("resumed") else "started"
+        return f"\033[2m{tag} · {data['model']}\033[0m"
     if type_ == "text":
         return data["text"]
     if type_ == "tool_call":
@@ -1866,13 +2040,21 @@ def describe(type_, data):
 
 
 def status(run_id):
-    path = RUNS / run_id / "events.db"
+    run = RUNS / run_id
+    if (run / ".resuming").exists():
+        return "resuming"
+    path = run / "events.db"
     if not path.exists():
         return "waiting"
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    types = [t for (t,) in db.execute("select type from events")]
-    if "run_done" in types:
-        return "finished"
+    try:
+        if run_finished(db):
+            return "finished"
+        since = db.execute(
+            "select coalesce(max(id), 0) from events where type in ('run_start', 'run_resumed')").fetchone()[0]
+        types = [t for (t,) in db.execute("select type from events where id >= ?", (since,))]
+    finally:
+        db.close()
     done = types.count("agent_done") + types.count("agent_error")
     return f"running ({done}/{types.count('agent_start')} agents done)"
 
@@ -1892,25 +2074,35 @@ def summary(run_id):
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     agents, last_words, errors = {}, {}, []
     out["state"] = "running"
-    for who, type_, data in db.execute("select agent, type, data from events order by id"):
-        data = json.loads(data)
-        if type_ == "agent_start":
-            agents.setdefault(who, {"id": who, "state": "working"})
-        elif type_ == "turn_start":
-            last_words[who] = []
-        elif type_ == "text" and who:
-            last_words.setdefault(who, []).append(data["text"])
-        elif type_ == "agent_done":
-            agents.setdefault(who, {"id": who}).update(state="done", stop=data["stop"], tokens=data.get("tokens"),
-                                                       cost=data.get("cost"))
-        elif type_ == "agent_error":
-            agents.setdefault(who, {"id": who}).update(state="failed", error=data["error"])
-            errors.append(who)
-        elif type_ == "project_changes":
-            out["project"] = data
-        elif type_ == "run_done":
-            out.update(state="finished", outcome=data.get("outcome") or ("stopped" if data["stopped"] else "quiescent"),
-                       tokens=data.get("tokens"), cost=data.get("cost"))
+    try:
+        for who, type_, data in db.execute("select agent, type, data from events order by id"):
+            data = json.loads(data)
+            if type_ == "run_resumed":
+                out["state"] = "running"
+                out.pop("outcome", None)
+                errors = []
+            elif type_ == "agent_start":
+                agents.setdefault(who, {"id": who}).update(state="working")
+            elif type_ == "turn_start":
+                last_words[who] = []
+            elif type_ == "text" and who:
+                last_words.setdefault(who, []).append(data["text"])
+            elif type_ == "agent_done":
+                agents.setdefault(who, {"id": who}).update(state="done", stop=data["stop"], tokens=data.get("tokens"),
+                                                           cost=data.get("cost"))
+            elif type_ == "agent_error":
+                agents.setdefault(who, {"id": who}).update(state="failed", error=data["error"])
+                errors.append(who)
+            elif type_ == "project_changes":
+                out["project"] = data
+            elif type_ == "run_done":
+                out.update(state="finished", outcome=data.get("outcome") or ("stopped" if data["stopped"] else "quiescent"),
+                           tokens=data.get("tokens"), cost=data.get("cost"))
+    finally:
+        db.close()
+    if (run / ".resuming").exists():
+        out["state"] = "waiting"
+        out.pop("outcome", None)
     if out["state"] == "finished" and errors and out["outcome"] == "quiescent":
         out["outcome"] = "finished with errors"
     for agent in agents.values():
@@ -2016,38 +2208,26 @@ def stop(run_id):
     print(f"stopping {run_id}")
 
 
-def send(run_id, agent, text, sender="user", interrupt=False):
-    """Queue a steering message for a running agent. Returns its client_id.
-
-    Drops an atomic JSON file in runs/<id>/.operator/; the harness picks it up on its next tick
-    and delivers it inline (if the agent supports mid-turn steering), by interrupting the current
-    turn (--interrupt), or into the agent's inbox for its next turn."""
-    if not run_id or "/" in run_id or run_id.startswith(".") or not (RUNS / run_id).is_dir():
-        raise ValueError(f"no run named {run_id}")
-    if not str(text or "").strip():
-        raise ValueError("message is empty")
-    run = RUNS / run_id
-    db_path = run / "events.db"
-    if db_path.exists():
-        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        try:
-            if db.execute("select 1 from events where type = 'run_done' limit 1").fetchone():
-                raise ValueError(f"{run_id} has already finished")
-        finally:
-            db.close()
-    known, live = set(), {}
+def known_agents(run):
+    """Every agent id that exists in a run: from swarm.json, state.json, and status.json."""
+    known = set()
     if (run / "swarm.json").exists():
         known |= {a["id"] for a in json.loads((run / "swarm.json").read_text()).get("agents", [])}
-    if (run / "status.json").exists():
+    if (run / "state.json").exists():
         try:
-            live = json.loads((run / "status.json").read_text())
-            known |= set(live)
+            known |= set((json.loads((run / "state.json").read_text()).get("agents") or {}))
         except ValueError:
             pass
-    if known and agent not in known:
-        raise ValueError(f"no agent called {agent!r} in {run_id} (known: {', '.join(sorted(known))})")
-    if agent in live and live[agent].get("state") in ("done", "failed"):
-        raise ValueError(f"{agent} has already {live[agent]['state']}")
+    if (run / "status.json").exists():
+        try:
+            known |= set(json.loads((run / "status.json").read_text()))
+        except ValueError:
+            pass
+    return known
+
+
+def drop_operator(run, agent, text, sender="user", interrupt=False):
+    """Write one atomic steering envelope into runs/<id>/.operator/. Returns client_id."""
     client_id = uuid.uuid4().hex
     envelope = {"id": client_id, "from": str(sender or "user").strip() or "user",
                 "to": agent, "text": str(text), "interrupt": bool(interrupt)}
@@ -2059,12 +2239,95 @@ def send(run_id, agent, text, sender="user", interrupt=False):
     return client_id
 
 
-def wait_steer(run_id, client_id, wait_reply=False, timeout=120):
+def send(run_id, agent, text, sender="user", interrupt=False):
+    """Queue a steering message for a running agent. Returns its client_id.
+
+    Drops an atomic JSON file in runs/<id>/.operator/; the harness picks it up on its next tick
+    and delivers it inline (if the agent supports mid-turn steering), by interrupting the current
+    turn (--interrupt), or into the agent's inbox for its next turn."""
+    if not run_id or "/" in run_id or run_id.startswith(".") or not (RUNS / run_id).is_dir():
+        raise ValueError(f"no run named {run_id}")
+    if not str(text or "").strip():
+        raise ValueError("message is empty")
+    run = RUNS / run_id
+    resuming = (run / ".resuming").exists()
+    db_path = run / "events.db"
+    if db_path.exists() and not resuming:
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            if run_finished(db):
+                raise ValueError(f"{run_id} has already finished (use `neural-swarm resume {run_id} {agent} ...` to wake it)")
+        finally:
+            db.close()
+    known = known_agents(run)
+    live = {}
+    if not resuming and (run / "status.json").exists():
+        try:
+            live = json.loads((run / "status.json").read_text())
+        except ValueError:
+            pass
+    if known and agent not in known:
+        raise ValueError(f"no agent called {agent!r} in {run_id} (known: {', '.join(sorted(known))})")
+    if agent in live and live[agent].get("state") in ("done", "failed"):
+        raise ValueError(f"{agent} has already {live[agent]['state']}")
+    return drop_operator(run, agent, text, sender=sender, interrupt=interrupt)
+
+
+def resume(run_id, messages, sender="user", add_budget=0, start_supervisor=True):
+    """Resume a finished swarm by queuing messages for one or more agents and restarting the harness.
+
+    messages: list of (agent_id, text) pairs (or {agent_id: text}).
+    Agents wake lazily with their saved sessions; teammates they message also wake on demand.
+    Returns (client_ids, after_id)."""
+    if not run_id or "/" in run_id or run_id.startswith(".") or not (RUNS / run_id).is_dir():
+        raise ValueError(f"no run named {run_id}")
+    run = RUNS / run_id
+    if not (run / "swarm.json").exists():
+        raise ValueError(f"{run_id} has no swarm.json")
+    if (run / ".resuming").exists():
+        raise ValueError(f"{run_id} is already resuming")
+    db_path = run / "events.db"
+    if not db_path.exists():
+        raise ValueError(f"{run_id} hasn't started yet")
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        if not run_finished(db):
+            raise ValueError(f"{run_id} is still running (use `neural-swarm send` to message it)")
+        after_id = db.execute("select coalesce(max(id), 0) from events").fetchone()[0]
+    finally:
+        db.close()
+    pairs = list(messages.items()) if isinstance(messages, dict) else list(messages)
+    if not pairs:
+        raise ValueError("give at least one message to wake an agent")
+    if add_budget < 0:
+        raise ValueError("--add-budget must be non-negative")
+    known = known_agents(run)
+    for agent, text in pairs:
+        if known and agent not in known:
+            raise ValueError(f"no agent called {agent!r} in {run_id} (known: {', '.join(sorted(known))})")
+        if not str(text or "").strip():
+            raise ValueError(f"message for {agent} is empty")
+    marker = run / ".resuming"
+    temp_marker = run / f".resuming.{os.getpid()}.tmp"
+    temp_marker.write_text(json.dumps({"add_budget": int(add_budget or 0)}))
+    temp_marker.rename(marker)
+    client_ids = [drop_operator(run, agent, text, sender=sender) for agent, text in pairs]
+    REQUESTS.mkdir(parents=True, exist_ok=True)
+    req = REQUESTS / f".{run_id}.tmp"
+    req.write_text(json.dumps({"id": run_id}))
+    req.rename(REQUESTS / f"{run_id}.json")
+    if start_supervisor:
+        ensure_supervisor()
+    return client_ids, after_id
+
+
+def wait_steer(run_id, client_id, wait_reply=False, timeout=120, after_id=0):
     """Wait for a steering message to be delivered (and optionally answered). Returns (exit_code, info)."""
-    db_path = RUNS / run_id / "events.db"
+    run = RUNS / run_id
+    db_path = run / "events.db"
     deadline = time.time() + (timeout if wait_reply else min(timeout, 3))
     steer_id = target = mode = msg_id = started_id = None
-    last, lines = 0, []
+    last, lines = after_id, []
     db = None
     try:
         while True:
@@ -2086,14 +2349,15 @@ def wait_steer(run_id, client_id, wait_reply=False, timeout=120):
                     elif kind == "steer_rejected" and data.get("client_id") == client_id:
                         return 1, {"id": run_id, "client_id": client_id, "agent": data.get("to"),
                                    "state": "rejected", "reason": data.get("reason")}
-                    elif kind == "run_done":
+                    elif kind == "run_done" and not events_after(db, ev_id) and not (run / ".resuming").exists():
                         return 1, {"id": run_id, "client_id": client_id, "state": "finished",
                                    "reason": "run finished before message was delivered"}
                     continue
                 if started_id is None:
                     if kind == "turn_start" and who == target and msg_id in (data.get("messages") or []):
                         started_id = ev_id
-                    elif (kind in ("agent_done", "agent_error") and who == target) or kind == "run_done":
+                    elif (kind in ("agent_done", "agent_error") and who == target) or (
+                            kind == "run_done" and not events_after(db, ev_id) and not (run / ".resuming").exists()):
                         return 1, {"id": run_id, "client_id": client_id, "agent": target, "msg": msg_id,
                                    "mode": mode, "state": kind, "reply": ""}
                 else:
@@ -2144,6 +2408,17 @@ def main():
     p.add_argument("--interrupt", action="store_true", help="cancel current turn if busy and deliver immediately")
     p.add_argument("--wait", action="store_true", help="wait for the agent's response turn to finish")
     p.add_argument("--timeout", type=int, default=120, help="seconds to wait with --wait")
+    p.add_argument("--json", action="store_true")
+    p = commands.add_parser("resume")
+    p.add_argument("id", help="finished run id to wake")
+    p.add_argument("agent", nargs="?", help="agent id to message (or use -m agent=text)")
+    p.add_argument("text", nargs="?", help="message text, or - to read from stdin")
+    p.add_argument("-m", "--message", action="append", default=[], metavar="AGENT=TEXT",
+                   help="message an agent (repeatable to wake multiple agents)")
+    p.add_argument("--from", dest="sender", default="user", help="sender label (default: user)")
+    p.add_argument("--add-budget", type=int, default=0, help="extra tokens to add to the swarm (and exhausted agents)")
+    p.add_argument("--wait", action="store_true", help="wait for reply (single agent) or quiescence (multiple)")
+    p.add_argument("--timeout", type=int, default=240, help="seconds to wait with --wait")
     p.add_argument("--json", action="store_true")
     commands.add_parser("ls")
     commands.add_parser("stop").add_argument("id")
@@ -2219,6 +2494,47 @@ def main():
         else:
             print(f"{info['state']}: {info.get('reason') or info.get('reply') or ''}", file=sys.stderr)
         sys.exit(code)
+    elif args.command == "resume":
+        pairs = []
+        if args.agent is not None:
+            if args.text is None:
+                sys.exit("not resumed: give a message text after the agent id (or use -m agent=text)")
+            pairs.append((args.agent, sys.stdin.read() if args.text == "-" else args.text))
+        for item in args.message:
+            if "=" not in item:
+                sys.exit(f"not resumed: --message must be AGENT=TEXT (got {item!r})")
+            who, body = item.split("=", 1)
+            pairs.append((who.strip(), body))
+        if not pairs:
+            sys.exit("not resumed: give `<agent> <text>` or `-m agent=text`")
+        try:
+            client_ids, after_id = resume(args.id, pairs, sender=args.sender, add_budget=args.add_budget)
+        except ValueError as bad:
+            sys.exit(f"not resumed: {bad}")
+        except PermissionError as walled:
+            sys.exit(f"not resumed: can't write {walled.filename} (sandboxed?). Run the same command in a terminal.")
+        if args.wait:
+            if len(client_ids) == 1:
+                code, info = wait_steer(args.id, client_ids[0], wait_reply=True, timeout=args.timeout, after_id=after_id)
+                if args.json:
+                    print(json.dumps(info, indent=2))
+                elif info["state"] == "replied":
+                    print(f"[{info['msg']}] {info['agent']} (resumed):")
+                    if info["reply"]:
+                        print(info["reply"])
+                else:
+                    print(f"{info['state']}: {info.get('reason') or info.get('reply') or ''}", file=sys.stderr)
+                sys.exit(code)
+            code, info = wait(args.id, args.timeout)
+            print(json.dumps(info, indent=2) if args.json else show(info))
+            sys.exit(code)
+        print(args.id)
+        url = supervisor_url()
+        if url:
+            print(f"follow it: {url}/#/run/{args.id}", file=sys.stderr)
+        elif not supervisor():
+            print("note: no supervisor came up (sandboxed?). Run `neural-swarm up` in a terminal.", file=sys.stderr)
+        print(f"wait for it: neural-swarm wait {args.id}", file=sys.stderr)
     elif args.command == "ls":
         ls()
     elif args.command == "stop":

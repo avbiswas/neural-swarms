@@ -71,6 +71,10 @@ launch it; the harness runs it.
    running agent (inline mid-turn on `claude`, or queued for its next turn on
    all agents; add `--interrupt` to cancel the current turn and deliver
    immediately, `--wait` to block for its reply, `--from god` to tag yourself).
+   `neural-swarm resume <id> <agent> "<message>"` (or `-m a="..." -m b="..."`)
+   wakes a **finished** swarm by messaging one or more agents — each resumes its
+   prior session and teammates they message wake on demand until quiescent again
+   (add `--wait` to get the reply / summary back, `--add-budget N` if it ran out).
    `neural-swarm stop <id>` stops it early if the user asks.
 
 ## The file
