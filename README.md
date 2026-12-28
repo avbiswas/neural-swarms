@@ -11,15 +11,34 @@ Built step by step for a video on [Neural Breakdown with AVB](https://www.youtub
 
 ## Getting started
 
+**Option 1 — Paste into your coding agent** (Claude Code, Codex, Antigravity, Cursor):
+
+> Install neural-swarms for me: https://raw.githubusercontent.com/avbiswas/neural-swarms/main/INSTALL.md
+
+Or install the skill directly via [skills.sh](https://skills.sh):
+
 ```bash
-uv tool install git+https://github.com/avbiswas/neural-swarms
-neural-swarm init        # installs the neural-swarm-god skill
-neural-swarm providers   # set up the agents you want to use
+npx skills add avbiswas/neural-swarms
 ```
+
+**Option 2 — One-line terminal install** (macOS / Linux):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/avbiswas/neural-swarms/main/install.sh | sh
+```
+
+**Option 3 — With `uv` directly:**
+
+```bash
+uv tool install neural-swarms   # or git+https://github.com/avbiswas/neural-swarms
+neural-swarm init               # installs the skill and auto-configures logged-in CLIs
+```
+
+`neural-swarm init` installs the `neural-swarm-god` skill and automatically configures any local CLIs you're already logged into (`claude`, `codex`, `agy`). Run `neural-swarm providers` only if you want to add an API-key provider or another login.
 
 It runs on macOS, Linux and Windows. On Linux, also install bubblewrap (`sudo apt install bubblewrap`), so Claude Code and Codex agents run in a sandbox; see [Supported agents](#supported-agents).
 
-You need at least one [supported agent](#supported-agents) installed and set up. Then open your coding agent in any folder and ask it for a swarm:
+Once installed, open your coding agent in any folder and ask it for a swarm:
 
 > This repo is missing sentence counting. Use a neural-swarm with two Claude Code agents to add and review it.
 
@@ -151,10 +170,12 @@ See [External environments](#external-environments).
 A swarm can have up to 8 agents and 2,000,000 tokens. Raise that with `--max-agents` and `--max-tokens`, on both `validate` and `launch`.
 
 ```bash
-neural-swarm ls           # every run
-neural-swarm watch <id>   # follow one in the terminal
-neural-swarm stop <id>    # stop one early
-neural-swarm down         # stop the background supervisor and web view
+neural-swarm ls                              # every run
+neural-swarm watch <id>                      # follow one in the terminal
+neural-swarm send <id> <agent> "<message>"   # steer a running agent (--interrupt, --wait)
+neural-swarm resume <id> <agent> "<message>" # wake a finished swarm with saved sessions (--wait)
+neural-swarm stop <id>                       # stop one early
+neural-swarm down                            # stop the background supervisor and web view
 ```
 
 ## Supported agents

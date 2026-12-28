@@ -155,6 +155,21 @@ def add(name, found, from_env=False):
     return None
 
 
+def auto_configure():
+    """Configure any login-based CLI provider (claude, codex, agy) that is already installed and
+    logged in on this machine. Never prompts and never touches API keys. Returns names added."""
+    saved, added = read(), []
+    for name, provider in PROVIDERS.items():
+        if "login" not in provider or configured(name, saved):
+            continue
+        if not unavailable(name) and logged_in(name):
+            saved[name] = {}
+            added.append(name)
+    if added:
+        write(saved)
+    return added
+
+
 def show():
     saved = read()
     for number, (name, provider) in enumerate(PROVIDERS.items(), 1):

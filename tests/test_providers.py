@@ -88,3 +88,26 @@ def test_agy_provider_setup(machine):
     providers.main(["add", "agy"], dict)
     assert providers.read() == {"agy": {}}
     assert providers.problems(cfg) == []
+
+
+def test_auto_configure_adds_only_logged_in_clis(machine, monkeypatch):
+    monkeypatch.setattr(providers, "unavailable", lambda name: None if name in ("claude", "codex", "claude-acp") else "missing")
+    monkeypatch.setattr(providers, "logged_in", lambda name: name == "claude")
+    added = providers.auto_configure()
+    assert added == ["claude"]
+    assert providers.read() == {"claude": {}}
+    # Idempotent: calling again adds nothing and preserves existing API keys
+    providers.write({"claude": {}, "claude-acp": {"ANTHROPIC_API_KEY": "k"}})
+    assert providers.auto_configure() == []
+    assert providers.read() == {"claude": {}, "claude-acp": {"ANTHROPIC_API_KEY": "k"}}
+
+
+def test_init_auto_configures_logged_in_clis(machine, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr(providers, "logged_in", lambda name: name in ("claude", "agy"))
+    swarm.init()
+    out = capsys.readouterr().out
+    assert "auto-configured logged-in CLIs: claude, agy" in out
+    assert providers.read() == {"claude": {}, "agy": {}}
+    assert (tmp_path / ".claude" / "skills" / "neural-swarm-god" / "SKILL.md").exists()
+    assert (tmp_path / ".agents" / "skills" / "neural-swarm-god" / "SKILL.md").exists()

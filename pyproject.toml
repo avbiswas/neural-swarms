@@ -3,11 +3,28 @@ name = "neural-swarms"
 version = "0.1.0"
 description = "A minimal harness that gives birth to swarms of coding agents"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+authors = [{ name = "Avishek Biswas" }]
+keywords = ["ai", "agents", "swarm", "claude-code", "codex", "acp", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 dependencies = [
     "pydantic>=2.14.4",
     "pyyaml>=6.0.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/avbiswas/neural-swarms"
+Repository = "https://github.com/avbiswas/neural-swarms"
+Issues = "https://github.com/avbiswas/neural-swarms/issues"
 
 [project.scripts]
 neural-swarm = "neural_swarms.swarm:main"
@@ -18,3 +35,13 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["neural_swarms"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "neural_swarms",
+    "LICENSE",
+    "README.md",
+    "INSTALL.md",
+    "install.sh",
+    "pyproject.toml",
+]

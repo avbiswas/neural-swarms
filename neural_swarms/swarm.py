@@ -2172,7 +2172,10 @@ def init():
         except OSError:  # Windows without developer mode can't make links: a copy, renewed by every init
             shutil.copytree(skill, target)
             print(f"✓ skill installed (a copy; run `neural-swarm init` again after upgrading): {target}")
-    print("\nproviders (set one up with `neural-swarm providers`):")
+    added = providers.auto_configure()
+    if added:
+        print(f"✓ auto-configured logged-in CLIs: {', '.join(added)}")
+    print("\nproviders (add more with `neural-swarm providers`):")
     providers.show()
     print()
     print(f"✓ runs will live in {HOME}")
