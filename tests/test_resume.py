@@ -18,7 +18,7 @@ FAKE_ACP_PERSIST = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 
-store = Path(os.environ["ACP_STORE"])
+store = Path.cwd() / ".acp-store.json"
 can_load = os.environ.get("ACP_LOAD", "1") == "1"
 sessions = json.loads(store.read_text()) if store.exists() else {}
 
@@ -168,7 +168,6 @@ def events(run, kind=None):
 
 def test_acp_session_load_resume_and_replay_suppression(tmp_path, monkeypatch):
     acp = make_script(tmp_path, "acp", FAKE_ACP_PERSIST)
-    monkeypatch.setenv("ACP_STORE", str(tmp_path / "acp-store.json"))
     monkeypatch.setenv("ACP_LOAD", "1")
     run, reqs = setup_env(tmp_path, monkeypatch, "res-acp", [
         {"id": "alice", "command": [sys.executable, acp], "model": "m", "budget_tokens": 50000,
@@ -214,7 +213,6 @@ def test_acp_session_load_resume_and_replay_suppression(tmp_path, monkeypatch):
 
 def test_acp_resume_fallback_recap_when_load_unsupported_or_no_state(tmp_path, monkeypatch):
     acp = make_script(tmp_path, "acp", FAKE_ACP_PERSIST)
-    monkeypatch.setenv("ACP_STORE", str(tmp_path / "acp-store.json"))
     monkeypatch.setenv("ACP_LOAD", "0")
     run, _ = setup_env(tmp_path, monkeypatch, "res-fallback", [
         {"id": "alice", "command": [sys.executable, acp], "model": "m", "budget_tokens": 50000,
@@ -280,7 +278,6 @@ def test_codex_cli_resume_uses_saved_thread_id(tmp_path, monkeypatch):
 
 def test_resumed_agent_can_wake_teammate_with_its_saved_session(tmp_path, monkeypatch):
     acp = make_script(tmp_path, "acp", FAKE_ACP_PERSIST)
-    monkeypatch.setenv("ACP_STORE", str(tmp_path / "acp-store.json"))
     monkeypatch.setenv("ACP_LOAD", "1")
     run, _ = setup_env(tmp_path, monkeypatch, "res-team", [
         {"id": "alice", "command": [sys.executable, acp], "model": "m", "budget_tokens": 50000, "prompt": "alice"},
@@ -298,7 +295,6 @@ def test_resumed_agent_can_wake_teammate_with_its_saved_session(tmp_path, monkey
 
 def test_multi_agent_resume_and_add_budget(tmp_path, monkeypatch):
     acp = make_script(tmp_path, "acp", FAKE_ACP_PERSIST)
-    monkeypatch.setenv("ACP_STORE", str(tmp_path / "acp-store.json"))
     monkeypatch.setenv("ACP_LOAD", "1")
     run, _ = setup_env(tmp_path, monkeypatch, "res-budget", [
         {"id": "alice", "command": [sys.executable, acp], "model": "m", "budget_tokens": 500, "prompt": "BURN_BUDGET"},
