@@ -67,6 +67,10 @@ launch it; the harness runs it.
    if it takes a while). When it finishes, tell the user how it ended, what it
    cost, and what the agents said in the end, and where their work is. For a
    project swarm, list the files it changed (`wait` prints them).
+   `neural-swarm send <id> <agent> "<message>"` sends a steering message to a
+   running agent (inline mid-turn on `claude`, or queued for its next turn on
+   all agents; add `--interrupt` to cancel the current turn and deliver
+   immediately, `--wait` to block for its reply, `--from god` to tag yourself).
    `neural-swarm stop <id>` stops it early if the user asks.
 
 ## The file

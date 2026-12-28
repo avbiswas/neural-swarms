@@ -7,6 +7,7 @@
       --project .                         agents with `write: [project]` edit this folder directly
   neural-swarm wait <id> [--timeout 240]  wait for it to finish, then print what happened (--json for agents)
   neural-swarm watch <id>                 stream what every agent is doing
+  neural-swarm send <id> <agent> <text>   send a steering message to a running agent (--interrupt, --wait)
   neural-swarm ls                         every run and how it's doing
   neural-swarm stop <id>                  stop a run
   neural-swarm up | down                 the supervisor + web view at http://localhost:8642 (launch starts it for you)
@@ -533,6 +534,7 @@ class Agent:
         self.handling = []  # requests (expect_reply) shown to it and not yet settled: it owes replies
         self.may_reply = {}  # message id -> sender: what it may answer this turn, each once
         self.sends = 0  # messages sent in this turn
+        self.interrupted = False  # cancelled by an operator steer (--interrupt), not a failure
         # budget: tokens are neural-code's session totals (prompt + completion), across every turn
         self.budget = spec.get("budget_tokens") or 0
         self.price = None  # $ per token, if known
@@ -732,6 +734,10 @@ class Agent:
         """Stop the turn it is in (the post office kills it after a grace period if it doesn't)."""
         self.send({"method": "session/cancel", "params": {"sessionId": self.session}})
 
+    def steer(self, text):
+        """Inject a message mid-turn while busy, if the adapter supports it. False: queue in inbox."""
+        return False
+
 
 # The `claude` CLI's built-in tools a swarm agent needs. Its scheduling and notification tools
 # (CronCreate, ScheduleWakeup, ...) would live only inside one turn and silently never fire.
@@ -788,13 +794,19 @@ class ClaudeAgent(Agent):
         self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": text},
                                            "parent_tool_use_id": None}) + "\n").encode())
         await self.proc.stdin.drain()
+        self._accepting_steer = True
         result = None
-        async for raw in self.proc.stdout:
-            event = json.loads(raw)
-            self.on_event(event)
-            if event.get("type") == "result":
-                result = event
-                self.proc.stdin.close()  # the turn is over: claude exits
+        try:
+            async for raw in self.proc.stdout:
+                event = json.loads(raw)
+                self.on_event(event)
+                if event.get("type") == "result":
+                    result = event
+                    self._accepting_steer = False
+                    if not self.proc.stdin.is_closing():
+                        self.proc.stdin.close()  # the turn is over: claude exits
+        finally:
+            self._accepting_steer = False
         await self.proc.wait()
         self.flush()
         self.log_decisions()
@@ -864,6 +876,20 @@ class ClaudeAgent(Agent):
         if getattr(self, "proc", None) and self.proc.returncode is None:
             self.proc.terminate()
 
+    def steer(self, text):
+        """Inject a user message into the running stream-json turn (picked up after the next tool call)."""
+        proc = getattr(self, "proc", None)
+        if not getattr(self, "_accepting_steer", False) or not proc or proc.returncode is not None:
+            return False
+        if not proc.stdin or proc.stdin.is_closing():
+            return False
+        try:
+            proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": text},
+                                          "parent_tool_use_id": None}) + "\n").encode())
+        except OSError:
+            return False
+        return True
+
     async def close(self):
         if getattr(self, "proc", None) and self.proc.returncode is None:
             self.proc.kill()
@@ -925,6 +951,9 @@ class CodexAgent(ClaudeAgent):
         if not done:
             raise RuntimeError(f"codex exited ({self.proc.returncode}) without finishing the turn")
         return {"stopReason": "end_turn"}
+
+    def steer(self, text):
+        return False  # codex exec runs one turn per subprocess with stdin=DEVNULL
 
     def on_item(self, kind, item):
         what = item.get("type")
@@ -1091,6 +1120,14 @@ class World:
                 self.proc.kill()
 
 
+def steer_prompt(msg_id, sender, text):
+    """How a mid-turn (inline) operator steering message is shown to an agent."""
+    lines = [f"[{msg_id}] from {sender} (operator steering message):"]
+    lines += [f"│ {line}" for line in text.splitlines()]
+    lines += ["", "Address this message directly in your response and continue your work."]
+    return "\n".join(lines)
+
+
 class PostOffice:
     """Delivers messages and wakes agents. The only thing that decides who runs next.
 
@@ -1134,6 +1171,7 @@ class PostOffice:
                 agent.state = "dormant"
         self.requests = {}  # message id -> (from, to): answers still owed
         self.budget = swarm.get("budget_tokens") or sum(a.budget for a in self.agents.values())
+        self.operator = run / ".operator"  # steering messages dropped by the user or god agent
         self.warned = self.halted = False  # the whole swarm: 80% used / out of budget
         self.changed = asyncio.Event()
         self.turns = set()  # running turn tasks
@@ -1337,6 +1375,58 @@ class PostOffice:
             in_reply_to=None, wake=True)
         self.deliver(message)
 
+    def collect_operator(self):
+        """Read steering messages dropped in runs/<id>/.operator/ by the user or god agent."""
+        if not self.operator.is_dir():
+            return
+        for path in sorted(self.operator.glob("*.json"), key=lambda p: p.stat().st_mtime):
+            try:
+                envelope = json.loads(path.read_text())
+            except (OSError, ValueError):
+                log(self.db, None, "steer_rejected", reason="unreadable", file=path.name)
+            else:
+                self.accept_steer(envelope)
+            path.unlink(missing_ok=True)
+
+    def accept_steer(self, envelope):
+        to = envelope.get("to")
+        sender = str(envelope.get("from") or "user").strip() or "user"
+        text = str(envelope.get("text") or "")
+        client_id = str(envelope.get("id") or uuid.uuid4().hex)
+        interrupt = bool(envelope.get("interrupt"))
+        recipient = self.agents.get(to)
+        reason = (
+            "the swarm is out of budget" if self.halted else
+            f"no agent called {to!r}" if recipient is None else
+            "empty message" if not text.strip() else
+            f"{to} has already {recipient.state}" if recipient.state in ("done", "failed") else
+            f"{to} is out of budget" if recipient.exhausted else None)
+        if not reason and self.db.execute("select 1 from messages where sender = ? and client_id = ?",
+                                          (sender, client_id)).fetchone():
+            return  # already handled
+        if reason:
+            log(self.db, to if recipient else None, "steer_rejected", client_id=client_id, sender=sender, to=to,
+                reason=reason)
+            return
+        cur = self.db.execute(
+            "insert into messages (ts, sender, recipient, client_id, text, expect_reply, in_reply_to)"
+            " values (?, ?, ?, ?, ?, ?, ?)",
+            (time.time(), sender, to, client_id, text, False, None))
+        msg_id = cur.lastrowid
+        message = {"id": msg_id, "from": sender, "to": to, "text": text, "expect_reply": False,
+                   "kind": "steer", "in_reply_to": None, "wake": True}
+        if recipient.state == "busy" and interrupt:
+            log(self.db, to, "steer", msg=msg_id, client_id=client_id, sender=sender, text=text, mode="interrupt")
+            recipient.inbox.append(message)
+            recipient.interrupted = True
+            recipient.cancel()
+            self.changed.set()
+        elif recipient.state == "busy" and recipient.steer(steer_prompt(msg_id, sender, text)):
+            log(self.db, to, "steer", msg=msg_id, client_id=client_id, sender=sender, text=text, mode="inline")
+        else:
+            log(self.db, to, "steer", msg=msg_id, client_id=client_id, sender=sender, text=text, mode="inbox")
+            self.deliver(message)
+
     def deliver(self, message):
         recipient = self.agents[message["to"]]
         if recipient.state in ("done", "failed"):
@@ -1437,6 +1527,9 @@ class PostOffice:
                     "" if m["wake"] else " - a note, no action needed")
                 lines.append(f"[{m['id']}] from {m['from']}{note}:")
                 lines += [f"│ {line}" for line in m["text"].splitlines()]
+            elif m["kind"] == "steer":
+                lines.append(f"[{m['id']}] from {m['from']} (operator steering message):")
+                lines += [f"│ {line}" for line in m["text"].splitlines()]
             elif m["kind"] == "refused":
                 lines.append(f"· {m['text']}.")
             elif m["kind"] == "receipt":
@@ -1479,6 +1572,10 @@ class PostOffice:
             agent.flush()
             why = "timed out" if isinstance(failure, TimeoutError) else f"{type(failure).__name__}: {failure}"
         self.collect(agent)  # what it sent before the turn ended counts - before anything else
+        interrupted = agent.interrupted and not agent.exhausted and agent.state != "failed"
+        agent.interrupted = False
+        if interrupted:
+            why = None
         if agent.exhausted:
             why = agent.cut
         if agent.state == "failed":
@@ -1486,7 +1583,8 @@ class PostOffice:
         if why:
             self.fail(agent, why)  # fails every request still owed by it
         else:
-            log(self.db, agent.id, "turn_end", turn=agent.turns, stop=result.get("stopReason"), tokens=agent.tokens,
+            log(self.db, agent.id, "turn_end", turn=agent.turns,
+                stop="interrupted" if interrupted else result.get("stopReason"), tokens=agent.tokens,
                 cost=round(agent.cost, 6))
             # A request it hasn't answered: if it is waiting on someone itself, it's
             # probably finding out - the request stays open. If not, the asker is told.
@@ -1548,6 +1646,7 @@ class PostOffice:
                 return
         await asyncio.gather(*(open_one(a) for a in self.agents.values() if a.id in self.start))
         while True:
+            self.collect_operator()
             for agent in list(self.agents.values()):
                 self.collect(agent)
             for agent in list(self.agents.values()):
@@ -1571,7 +1670,8 @@ class PostOffice:
             if self.halted and not busy:
                 return  # out of budget, and everyone has stopped
             world_busy = self.world and (self.world.calls or time.time() - self.world.last < 2)
-            if not busy and not mail and not world_busy and not any(
+            pending_operator = self.operator.is_dir() and any(self.operator.glob("*.json"))
+            if not busy and not mail and not world_busy and not pending_operator and not any(
                     any(a.outbox.glob("*.json")) for a in self.agents.values()):
                 return  # quiescent: nobody working, nothing to deliver, the world has gone quiet
             self.publish()
@@ -1722,6 +1822,11 @@ def describe(type_, data):
         return f"\033[1;36m✉ [{data['msg']}] {to}{ask}\033[0m\n" + "\n".join("  │ " + t for t in data["text"].splitlines())
     if type_ == "message_rejected":
         return f"\033[31m✉ rejected (to {data.get('to')}): {data['reason']}\033[0m"
+    if type_ == "steer":
+        return f"\033[1;35m↳ [{data['msg']}] from {data.get('sender', 'user')} ({data['mode']})\033[0m\n" + "\n".join(
+            "  │ " + t for t in data["text"].splitlines())
+    if type_ == "steer_rejected":
+        return f"\033[31m↳ steer rejected: {data['reason']}\033[0m"
     if type_ == "completion" and data["how"] != "reply":
         return f"\033[33m· [{data['request']}] {data['how']}: {data['why']}\033[0m"
     if type_ == "turn_start" and data["turn"] > 1:
@@ -1911,6 +2016,106 @@ def stop(run_id):
     print(f"stopping {run_id}")
 
 
+def send(run_id, agent, text, sender="user", interrupt=False):
+    """Queue a steering message for a running agent. Returns its client_id.
+
+    Drops an atomic JSON file in runs/<id>/.operator/; the harness picks it up on its next tick
+    and delivers it inline (if the agent supports mid-turn steering), by interrupting the current
+    turn (--interrupt), or into the agent's inbox for its next turn."""
+    if not run_id or "/" in run_id or run_id.startswith(".") or not (RUNS / run_id).is_dir():
+        raise ValueError(f"no run named {run_id}")
+    if not str(text or "").strip():
+        raise ValueError("message is empty")
+    run = RUNS / run_id
+    db_path = run / "events.db"
+    if db_path.exists():
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            if db.execute("select 1 from events where type = 'run_done' limit 1").fetchone():
+                raise ValueError(f"{run_id} has already finished")
+        finally:
+            db.close()
+    known, live = set(), {}
+    if (run / "swarm.json").exists():
+        known |= {a["id"] for a in json.loads((run / "swarm.json").read_text()).get("agents", [])}
+    if (run / "status.json").exists():
+        try:
+            live = json.loads((run / "status.json").read_text())
+            known |= set(live)
+        except ValueError:
+            pass
+    if known and agent not in known:
+        raise ValueError(f"no agent called {agent!r} in {run_id} (known: {', '.join(sorted(known))})")
+    if agent in live and live[agent].get("state") in ("done", "failed"):
+        raise ValueError(f"{agent} has already {live[agent]['state']}")
+    client_id = uuid.uuid4().hex
+    envelope = {"id": client_id, "from": str(sender or "user").strip() or "user",
+                "to": agent, "text": str(text), "interrupt": bool(interrupt)}
+    folder = run / ".operator"
+    folder.mkdir(parents=True, exist_ok=True)
+    temp = folder / f".{client_id}.tmp"
+    temp.write_text(json.dumps(envelope))
+    temp.rename(folder / f"{client_id}.json")
+    return client_id
+
+
+def wait_steer(run_id, client_id, wait_reply=False, timeout=120):
+    """Wait for a steering message to be delivered (and optionally answered). Returns (exit_code, info)."""
+    db_path = RUNS / run_id / "events.db"
+    deadline = time.time() + (timeout if wait_reply else min(timeout, 3))
+    steer_id = target = mode = msg_id = started_id = None
+    last, lines = 0, []
+    db = None
+    try:
+        while True:
+            if db is None and db_path.exists():
+                db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            rows = db.execute("select id, agent, type, data from events where id > ? order by id",
+                              (last,)).fetchall() if db else []
+            for ev_id, who, kind, raw in rows:
+                last = ev_id
+                data = json.loads(raw)
+                if steer_id is None:
+                    if kind == "steer" and data.get("client_id") == client_id:
+                        steer_id, target, mode, msg_id = ev_id, who, data.get("mode"), data.get("msg")
+                        if not wait_reply:
+                            return 0, {"id": run_id, "client_id": client_id, "agent": target,
+                                       "msg": msg_id, "mode": mode, "state": "delivered"}
+                        if mode == "inline":
+                            started_id = ev_id
+                    elif kind == "steer_rejected" and data.get("client_id") == client_id:
+                        return 1, {"id": run_id, "client_id": client_id, "agent": data.get("to"),
+                                   "state": "rejected", "reason": data.get("reason")}
+                    elif kind == "run_done":
+                        return 1, {"id": run_id, "client_id": client_id, "state": "finished",
+                                   "reason": "run finished before message was delivered"}
+                    continue
+                if started_id is None:
+                    if kind == "turn_start" and who == target and msg_id in (data.get("messages") or []):
+                        started_id = ev_id
+                    elif (kind in ("agent_done", "agent_error") and who == target) or kind == "run_done":
+                        return 1, {"id": run_id, "client_id": client_id, "agent": target, "msg": msg_id,
+                                   "mode": mode, "state": kind, "reply": ""}
+                else:
+                    if kind == "text" and who == target:
+                        lines.append(data.get("text", ""))
+                    elif (kind == "turn_end" and who == target) or (kind in ("agent_done", "agent_error") and who == target) or kind == "run_done":
+                        ok = kind in ("turn_end", "agent_done")
+                        return (0 if ok else 1), {"id": run_id, "client_id": client_id, "agent": target,
+                                                  "msg": msg_id, "mode": mode,
+                                                  "state": "replied" if ok else kind,
+                                                  "reply": "\n".join(lines).strip()}
+            if time.time() >= deadline:
+                if steer_id is None:
+                    return (124 if wait_reply else 0), {"id": run_id, "client_id": client_id, "state": "queued"}
+                return 124, {"id": run_id, "client_id": client_id, "agent": target, "msg": msg_id,
+                             "mode": mode, "state": "waiting", "reply": "\n".join(lines).strip()}
+            time.sleep(0.15)
+    finally:
+        if db is not None:
+            db.close()
+
+
 # ---------------------------------------------------------------- the CLI
 
 def main():
@@ -1931,6 +2136,15 @@ def main():
     p = commands.add_parser("watch")
     p.add_argument("id")
     p.add_argument("--agent", help="only this agent")
+    p = commands.add_parser("send")
+    p.add_argument("id")
+    p.add_argument("agent", help="agent id to steer")
+    p.add_argument("text", help="message text, or - to read from stdin")
+    p.add_argument("--from", dest="sender", default="user", help="sender label (default: user)")
+    p.add_argument("--interrupt", action="store_true", help="cancel current turn if busy and deliver immediately")
+    p.add_argument("--wait", action="store_true", help="wait for the agent's response turn to finish")
+    p.add_argument("--timeout", type=int, default=120, help="seconds to wait with --wait")
+    p.add_argument("--json", action="store_true")
     commands.add_parser("ls")
     commands.add_parser("stop").add_argument("id")
     commands.add_parser("up").add_argument("--port", type=int, default=8642)
@@ -1983,6 +2197,28 @@ def main():
             watch(args.id, args.agent)
         except KeyboardInterrupt:
             pass
+    elif args.command == "send":
+        text = sys.stdin.read() if args.text == "-" else args.text
+        try:
+            client_id = send(args.id, args.agent, text, sender=args.sender, interrupt=args.interrupt)
+        except ValueError as bad:
+            sys.exit(f"not sent: {bad}")
+        code, info = wait_steer(args.id, client_id, wait_reply=args.wait, timeout=args.timeout)
+        if args.json:
+            print(json.dumps(info, indent=2))
+        elif info["state"] == "delivered":
+            print(f"sent [{info['msg']}] to {info['agent']} ({info['mode']})")
+        elif info["state"] == "replied":
+            print(f"[{info['msg']}] {info['agent']} ({info['mode']}):")
+            if info["reply"]:
+                print(info["reply"])
+        elif info["state"] == "rejected":
+            print(f"rejected: {info.get('reason')}", file=sys.stderr)
+        elif info["state"] == "queued":
+            print(f"queued for {args.agent} (waiting for harness)")
+        else:
+            print(f"{info['state']}: {info.get('reason') or info.get('reply') or ''}", file=sys.stderr)
+        sys.exit(code)
     elif args.command == "ls":
         ls()
     elif args.command == "stop":

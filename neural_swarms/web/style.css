@@ -318,6 +318,18 @@ a { color: inherit; text-decoration: none; cursor: pointer; }
 .tl-legend .zz { width: 16px; height: 9px; background: rgba(233, 228, 218, .08); border: 1px dashed var(--faint); }
 .t-note.msg { color: var(--paper); }
 .t-note.msg.in { border-left: 2px solid var(--code); padding-left: 8px; }
+.t-note.msg.steer { border-left-color: var(--exec); }
+.steer-bar { position: sticky; bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+             max-width: 960px; margin-top: 24px; padding: 10px 12px; border: 1px solid var(--line);
+             border-radius: 8px; background: var(--panel); box-shadow: 0 8px 24px rgba(0, 0, 0, .45); }
+.steer-input { flex: 1; min-width: 220px; background: var(--ink); color: var(--paper); border: 1px solid var(--line);
+               border-radius: 6px; padding: 7px 10px; font: 13px var(--mono); }
+.steer-input:focus { outline: none; border-color: var(--signal); }
+.steer-opt { display: inline-flex; align-items: center; gap: 5px; font: 11.5px var(--mono); color: var(--muted); cursor: pointer; user-select: none; }
+.steer-send { padding: 7px 14px; border: 0; border-radius: 6px; background: var(--signal); color: #1a0d08;
+              font: 600 12px var(--mono); cursor: pointer; }
+.steer-send:hover { filter: brightness(1.08); }
+.steer-err { flex-basis: 100%; font: 12px var(--mono); color: var(--bad); }
 .t-note.sleep { color: var(--faint); font-style: italic; }
 blockquote.mail { margin: 6px 0 2px; padding: 4px 0 4px 12px; border-left: 2px solid var(--line); color: var(--paper);
   white-space: pre-wrap; font-family: var(--mono); font-size: 12.5px; }

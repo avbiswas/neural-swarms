@@ -10,8 +10,7 @@ HTTP server, and Server-Sent Events for the live stream.
   /api/runs/<id>/file?path=...     one file's contents
   /api/runs/<id>/renderer          the page the Feed draws the run with: the swarm's own, or ours
                                    (web/renderer.html; ?default asks for it), with web/bridge.js put in
-
-Read-only, like every view: it never writes to a run or talks to an agent.
+  POST /api/runs/<id>/send         queue a steering message for a running agent
 """
 
 import json
@@ -23,16 +22,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from . import swarm as swarm_mod
 from .home import RUNS
 
 PAGE = Path(__file__).resolve().parent / "web" / "index.html"
-PRIVATE = ("homes", "settings")  # agents' own homes (sessions, keys in memory) and sandbox settings
+PRIVATE = ("homes", "settings", ".operator")  # internal folders: homes, sandbox settings, operator queue
 ASSETS = {"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
 # A renderer is written by an agent and shows what agents said, so it gets no trust: an origin of
 # its own (it can't read this server's pages) and no network. It only hears what the Feed posts to it.
 RENDERER_RULES = ("sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
                   "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:")
 MAX_FILE = 512 * 1024  # bigger files are cut; this is a viewer, not a download server
+MAX_STEER = 32 * 1024
 
 
 def read_db(run_id):
@@ -134,6 +135,37 @@ class Handler(BaseHTTPRequestHandler):
             self.send('{"error": "not found"}', status=404)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the browser went away
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        parts = [p for p in url.path.split("/") if p]
+        try:
+            if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "send":
+                run_id = parts[2]
+                if not (RUNS / run_id).is_dir() or "/" in run_id or run_id.startswith("."):
+                    return self.send('{"error": "no such run"}', status=404)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    return self.send('{"error": "bad Content-Length"}', status=400)
+                if length <= 0 or length > MAX_STEER:
+                    return self.send('{"error": "invalid body size"}', status=400)
+                try:
+                    body = json.loads(self.rfile.read(length))
+                except ValueError:
+                    return self.send('{"error": "invalid JSON"}', status=400)
+                if not isinstance(body, dict) or not isinstance(body.get("to"), str):
+                    return self.send('{"error": "missing to"}', status=400)
+                try:
+                    client_id = swarm_mod.send(run_id, body["to"], body.get("text") or "",
+                                               sender=body.get("from") or "user",
+                                               interrupt=bool(body.get("interrupt")))
+                except ValueError as bad:
+                    return self.send(json.dumps({"error": str(bad)}), status=400)
+                return self.send(json.dumps({"ok": True, "id": client_id}))
+            self.send('{"error": "not found"}', status=404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def stream(self, run_id):
         """Every event after the last one the browser saw, then new ones as they land."""

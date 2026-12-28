@@ -102,7 +102,7 @@ function onEvent(e) {
     e.agents.forEach(agentFor);
     return touch();
   }
-  if (e.type === "run_done") { S.end = e.ts; S.final = e.stopped ? "stopped" : "finished"; return touch(); }
+  if (e.type === "run_done") { S.end = e.ts; S.final = e.stopped ? "stopped" : "finished"; drawAgentBar(); return touch(); }
   if (e.type === "swarm_budget_exhausted") { S.cut = e.ts; return touch(); }
   if (e.type === "swarm_budget_warning") { S.warned = e.ts; return touch(); }
 
@@ -159,6 +159,13 @@ function onEvent(e) {
       a.state = e.stop === "never started" ? "never started" : "done"; a.end = a.start ? e.ts : null; if (e.tokens) { a.tokens = e.tokens; a.usage.push([e.ts, a.tokens]); } a.now = "finished"; break;
     case "agent_error": a.state = "error"; a.end = e.ts; a.now = e.error; break;
     case "message_rejected": a.rejects.push({ ts: e.ts, why: e.reason || "refused" }); a.acts.push({ ts: e.ts, id: e.id, label: `✗ not allowed → ${e.to}` }); break;
+    case "steer":
+      S.msgs[e.msg] = { id: e.msg, from: e.sender || "user", to: a.name, ts: e.ts, text: e.text, expect: false, re: null, woke: e.mode === "inline" ? e.ts : null };
+      a.acts.push({ ts: e.ts, id: e.id, label: `↳ ${e.sender || "user"} (${e.mode}): ${plain(e.text)}` });
+      break;
+    case "steer_rejected":
+      a.acts.push({ ts: e.ts, id: e.id, label: `✗ steer rejected: ${e.reason}` });
+      break;
   }
   if (S.view?.kind === "agent" && S.view.name === a.name) appendEvent(S.view.ctx, e);
   if (S.view?.kind === "feed") queueFeed(S.view.ctx, e);
@@ -192,6 +199,7 @@ function go(path) { location.hash = `#/run/${enc(S.runId)}${path}`; }
 
 document.addEventListener("keydown", (ev) => {
   if (!S.runId || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(ev.target?.tagName)) return;
   if (ev.key === " " && (S.view?.kind !== "feed" || ev.target.tagName === "BUTTON")) return;  // scrolls, or presses it
   if (ev.key === " ") ev.preventDefault();
   onKey(ev.key);
@@ -869,6 +877,8 @@ function feedRow(e) {
   switch (e.type) {
     case "message": return ["message", `<div class="fd-to">✉ → ${to(e.to)} <span>[${e.msg}]${e.in_reply_to ? ` · answering [${e.in_reply_to}]` : ""}${e.expect_reply ? " · expects a reply" : ""}${e.wake === false ? " · note, doesn't wake them" : ""}</span></div><div class="fd-mail">${esc(e.text)}</div>`];
     case "message_rejected": return ["message", `<span class="bad">✉ → ${to(e.to)} rejected: ${esc(e.reason)}</span>`];
+    case "steer": return ["message", `<div class="fd-to">↳ <b>${esc(e.sender || "user")}</b> → ${to(e.agent)} <span>[${e.msg}] · ${esc(e.mode)}</span></div><div class="fd-mail">${esc(e.text)}</div>`];
+    case "steer_rejected": return ["message", `<span class="bad">↳ steer rejected: ${esc(e.reason)}</span>`];
     case "tool_call": return /send_message/.test(e.title || "") ? null : ["activity", `<span class="k ${kindOf(e)}">${KIND_LABEL[kindOf(e)]}</span> ${esc(shortTitle(e.title, e.agent))}`];
     case "permission": return ["activity", `⚠ asked permission: ${esc(e.title)} → ${esc(e.decision)}`];
     case "turn_start": return e.turn < 2 ? null : ["activity", `⏰ woken by ${(e.messages || []).map((m) => `[${m}]`).join(", ") || "a notice"}`];
@@ -897,10 +907,39 @@ function showAgent(name, at) {
       <span class="chip" id="ag-tools"></span></div>
     ${a.prompt ? `<details class="prompt"><summary>The prompt it was given</summary><div class="md">${markdown(a.prompt)}</div></details>` : ""}
     <div class="transcript" id="transcript"></div>
+    <form class="steer-bar" id="steer-form" hidden>
+      <input class="steer-input" id="steer-input" type="text" placeholder="Send a steering message to ${esc(name)}…" autocomplete="off">
+      <label class="steer-opt" title="Cancel current turn if busy and deliver immediately"><input type="checkbox" id="steer-interrupt">interrupt</label>
+      <button class="steer-send" type="submit">Send</button>
+      <div class="steer-err" id="steer-err" hidden></div>
+    </form>
     <button class="follow" id="follow" hidden>follow live ↓</button></div>`;
   ctx.el = $("transcript");
   for (const e of a.events) appendEvent(ctx, e, true);
   drawAgentBar(); drawRail(); drawVitals();
+  $("steer-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const input = $("steer-input"), err = $("steer-err"), text = input.value.trim();
+    if (!text) return;
+    err.hidden = true;
+    input.disabled = true;
+    try {
+      const res = await fetch(`/api/runs/${enc(S.runId)}/send`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ to: name, text, interrupt: $("steer-interrupt").checked }),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || "failed to send");
+      input.value = "";
+      $("steer-interrupt").checked = false;
+    } catch (e) {
+      err.textContent = e.message;
+      err.hidden = false;
+    } finally {
+      input.disabled = false;
+      input.focus();
+    }
+  };
   $("follow").onclick = () => { $("stage").scrollTop = $("stage").scrollHeight; };
   if (at) {
     const target = [...ctx.el.querySelectorAll("[data-ev]")].reverse().find((el) => Number(el.dataset.ev) <= at);
@@ -916,6 +955,7 @@ function drawAgentBar() {
   $("ag-state").className = `state ${a.state}`; $("ag-state").textContent = a.state;
   $("ag-tokens").innerHTML = `tokens ${bar(a.tokens, a.budget, a.color, 20)}`;
   $("ag-tools").textContent = `${a.tools} tool calls${a.failed ? ` · ${a.failed} failed` : ""}`;
+  if ($("steer-form")) $("steer-form").hidden = Boolean(S.final) || ["done", "error", "never started"].includes(a.state);
 }
 
 function appendEvent(ctx, e, replay = false) {
@@ -960,6 +1000,8 @@ function appendEvent(ctx, e, replay = false) {
     }
     case "completion": if (e.how !== "reply") note("permission", `· your [${e.request}] to ${esc(e.by)}: <b>${esc(e.how)}</b> - ${esc(e.why)}`); break;
     case "message_rejected": note("error", `✉ rejected (to ${esc(e.to ?? "?")}): ${esc(e.reason)}`); break;
+    case "steer": note("msg in steer", `↳ <b>[${e.msg}] from ${esc(e.sender || "user")}</b> · ${esc(e.mode)}<blockquote class="mail">${esc(e.text)}</blockquote>`); break;
+    case "steer_rejected": note("error", `↳ steer rejected: ${esc(e.reason)}`); break;
     case "agent_spawned": note("msg out", `✚ <b>created ${esc(e.child)}</b> from template ${esc(e.template)} · ${k(e.budget)} tokens, taken from its own (${k(e.parent_budget)} left)<blockquote class="mail">${esc(e.task)}</blockquote>`); break;
     case "spawn_refused": note("error", `✚ spawn refused (${esc(e.name || "?")}): ${esc(e.reason)}`); break;
     case "budget_warning": note("permission", `⚠ used 80% of its budget (${k(e.tokens)} of ${k(e.budget)} tokens)`); break;
