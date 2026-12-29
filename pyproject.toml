@@ -22,7 +22,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/avbiswas/neural-swarms"
+Homepage = "https://avbiswas.github.io/neural-swarms/"
 Repository = "https://github.com/avbiswas/neural-swarms"
 Issues = "https://github.com/avbiswas/neural-swarms/issues"
 

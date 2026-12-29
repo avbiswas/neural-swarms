@@ -1,5 +1,6 @@
 # neural-swarms
 
+**[Quickstart & Docs](https://avbiswas.github.io/neural-swarms/)** · **[PyPI](https://pypi.org/project/neural-swarms/)**
 
 Any coding agent can read the `neural-swarm-god` skill and launch a swarm!
 
@@ -13,7 +14,7 @@ Built step by step for a video on [Neural Breakdown with AVB](https://www.youtub
 
 **Option 1 — Paste into your coding agent** (Claude Code, Codex, Antigravity, Cursor):
 
-> Install neural-swarms for me: https://raw.githubusercontent.com/avbiswas/neural-swarms/main/INSTALL.md
+> Install neural-swarms for me: https://avbiswas.github.io/neural-swarms/install.md
 
 Or install the skill directly via [skills.sh](https://skills.sh):
 
@@ -24,7 +25,7 @@ npx skills add avbiswas/neural-swarms
 **Option 2 — One-line terminal install** (macOS / Linux):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/avbiswas/neural-swarms/main/install.sh | sh
+curl -fsSL https://avbiswas.github.io/neural-swarms/install.sh | sh
 ```
 
 **Option 3 — With `uv` directly:**

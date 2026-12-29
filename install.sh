@@ -1,6 +1,6 @@
 #!/bin/sh
 # One-line installer for neural-swarms:
-#   curl -fsSL https://raw.githubusercontent.com/avbiswas/neural-swarms/main/install.sh | sh
+#   curl -fsSL https://avbiswas.github.io/neural-swarms/install.sh | sh
 set -eu
 
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
