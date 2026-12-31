@@ -45,6 +45,9 @@ PROVIDERS = {
     "agy": {"program": "agy", "command": "[agy, acp]",
             "status": ["agy", "login", "--status"], "login": ["agy", "login"],
             "install": "https://antigravity.google"},
+    "hermes-acp": {"program": "hermes-acp", "command": "[hermes-acp]",
+                   "status": ["hermes", "acp", "--check"], "login": ["hermes", "acp", "--setup"],
+                   "install": "https://hermes-agent.nousresearch.com/docs"},
 }
 BY_PROGRAM = {p["program"]: name for name, p in PROVIDERS.items()}
 

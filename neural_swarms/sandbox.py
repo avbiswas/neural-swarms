@@ -24,8 +24,8 @@ from pathlib import Path
 
 from .config import PROJECT
 
-ADAPTERS = ("neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex", "agy")
-SANDBOXED = ("claude-agent-acp", "codex-acp", "claude", "codex", "agy")  # the ones this module wraps
+ADAPTERS = ("neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex", "agy", "hermes-acp")
+SANDBOXED = ("claude-agent-acp", "codex-acp", "claude", "codex", "agy", "hermes-acp")  # the ones this module wraps
 ACP = ("claude-agent-acp", "codex-acp")  # the ACP adapters: a home of their own in the run
 
 # The `claude` CLI runs on your own login, so it writes where your Claude Code does: its folder,
@@ -37,6 +37,8 @@ CLAUDE_PATHS = [Path.home() / ".claude", CLAUDE_CACHE]
 CODEX_PATHS = [Path.home() / ".codex"]
 # `agy acp` runs on your own Google login, so it reads and writes ~/.gemini.
 AGY_PATHS = [Path.home() / ".gemini"]
+# `hermes-acp` runs on your own Hermes config (`~/.hermes`): its sessions, skills and logins.
+HERMES_PATHS = [Path.home() / ".hermes"]
 CLAUDE_FILES = "^" + str(Path.home() / ".claude.json").replace(".", r"\.") + r"(\..*)?$"  # seatbelt: a regex
 CLAUDE_FILE = Path.home() / ".claude.json"  # bubblewrap binds files, not patterns: the file itself
 
@@ -233,6 +235,9 @@ def environment(home_dir, name):
     if name == "claude":
         return {"TMPDIR": str(home_dir / "tmp"), "CLAUDE_CODE_TMPDIR": str(home_dir / "tmp"),
                 "DISABLE_AUTOUPDATER": "1"}
+    if name == "hermes-acp":
+        # Keeps your home (the Hermes config, skills and logins live there); only its scratch moves.
+        return {"TMPDIR": str(home_dir / "tmp")}
     env = {"HOME": str(home_dir), "TMPDIR": str(home_dir / "tmp"),
            "XDG_CONFIG_HOME": str(home_dir / ".config"), "XDG_CACHE_HOME": str(home_dir / ".cache"),
            "XDG_DATA_HOME": str(home_dir / ".local" / "share"), "XDG_STATE_HOME": str(home_dir / ".local" / "state"),
@@ -296,7 +301,7 @@ def wrap(command, name, run, agent_id, write, project=None, hide=(), readable=()
         # widened to the agent's write roots. The key it logs in with stays in memory, not in an
         # auth.json in the run.
         (Path(env["CODEX_HOME"]) / "config.toml").write_text(codex_config(roots, fenced=bool(kind)))
-    also = {"claude": CLAUDE_PATHS, "codex": CODEX_PATHS, "agy": AGY_PATHS}.get(name, ())
+    also = {"claude": CLAUDE_PATHS, "codex": CODEX_PATHS, "agy": AGY_PATHS, "hermes-acp": HERMES_PATHS}.get(name, ())
     if kind == "seatbelt":
         files = CLAUDE_FILES if name == "claude" else None
         return ["sandbox-exec", "-p", profile(roots, home_dir, hide, readable, also, files), *command]
@@ -328,11 +333,15 @@ def session_settings(name, session, model, effort=None, fenced=True):
     past it, which the harness answers from the grants. The adapter's options are the truth: a value it
     doesn't offer is an error here, not a silent default."""
     options = {o.get("category"): o for o in session.get("configOptions") or []}
+    if name == "hermes-acp":  # its ids are "provider:model"; a bare model name is taken when it names one
+        model = resolve_hermes_model(options.get("model"), model)
     wanted = [("model", model, "model")] + ([("thought_level", effort, "effort")] if effort else [])
     if name in ("claude-agent-acp", "agy"):
         wanted.append(("mode", "default", "permission mode"))
     if name == "codex-acp":
         wanted.append(("mode", "agent-full-access" if fenced else "agent", "mode"))
+    if name == "hermes-acp":  # `ask`: edits go through the harness's permission check, answered from the grants
+        wanted.append(("mode", "ask", "permission mode"))
     calls = []
     for category, value, what in wanted:
         option = options.get(category)
@@ -340,10 +349,26 @@ def session_settings(name, session, model, effort=None, fenced=True):
             raise RuntimeError(f"{name} offers no {what} setting, so '{value}' can't be used")
         offered = [o.get("value") for o in option.get("options", [])]
         if value not in offered:
-            raise RuntimeError(f"{name} has no {what} '{value}' (it offers: {', '.join(map(str, offered))})")
+            shown = ", ".join(map(str, offered)) if len(offered) <= 20 else (
+                ", ".join(map(str, offered[:10])) + f", ... ({len(offered)} offered)")
+            raise RuntimeError(f"{name} has no {what} '{value}' (it offers: {shown})")
         calls.append(("session/set_config_option",
                       {"sessionId": session["sessionId"], "configId": option["id"], "value": value}))
     return calls
+
+
+def resolve_hermes_model(option, model):
+    """Hermes' model values are "provider:model" (165 of them on this machine). Accept the value
+    itself, or the bare model name when it names exactly one of them."""
+    if not option:
+        return model
+    offered = [o.get("value") for o in option.get("options", [])]
+    if model in offered:
+        return model
+    bare = [v for v in offered if isinstance(v, str) and v.split(":", 1)[-1] == model]
+    if len(bare) == 1:
+        return bare[0]
+    return model
 
 
 def usage(name, home_dir):

@@ -88,6 +88,8 @@ def kind_of(call):
     raw = call.get("rawInput")
     if not isinstance(raw, dict) or not raw:
         return None
+    if isinstance(raw.get("arguments"), dict):  # Hermes: {"tool": ..., "arguments": {...}}
+        raw = {**raw, **{k: v for k, v in raw["arguments"].items() if k not in raw}}
     if any(f in raw for f in COMMAND_FIELDS):
         return "execute"
     if "url" in raw or "query" in raw:
@@ -108,9 +110,10 @@ def paths_of(call):
         found.append(location.get("path") if isinstance(location, dict) else None)
     raw = call.get("rawInput")
     if isinstance(raw, dict):
-        found += [raw[f] for f in PATH_FIELDS if f in raw]
-        if isinstance(raw.get("changes"), dict):  # a patch: one entry per file
-            found += list(raw["changes"])
+        for source in (raw, raw.get("arguments") if isinstance(raw.get("arguments"), dict) else {}):
+            found += [source[f] for f in PATH_FIELDS if f in source]
+            if isinstance(source.get("changes"), dict):  # a patch: one entry per file
+                found += list(source["changes"])
     return found
 
 
@@ -140,12 +143,13 @@ def command_of(call):
     raw = call.get("rawInput")
     if not isinstance(raw, dict):
         return None
-    for field in COMMAND_FIELDS:
-        value = raw.get(field)
-        if isinstance(value, list) and all(isinstance(v, str) for v in value) and value:
-            return shlex.join(value) + " " + " ".join(value)  # the joined form and the raw words
-        if isinstance(value, str) and value.strip():
-            return value
+    for source in (raw, raw.get("arguments") if isinstance(raw.get("arguments"), dict) else {}):
+        for field in COMMAND_FIELDS:
+            value = source.get(field)
+            if isinstance(value, list) and all(isinstance(v, str) for v in value) and value:
+                return shlex.join(value) + " " + " ".join(value)  # the joined form and the raw words
+            if isinstance(value, str) and value.strip():
+                return value
     return None
 
 

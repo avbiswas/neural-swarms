@@ -629,7 +629,7 @@ class Agent:
                     "sessionId": resume_session, "cwd": str(self.cwd), "mcpServers": servers})
                 self.session = (loaded or {}).get("sessionId") or resume_session
                 resumed = True
-                if kind in (*ACP, "agy") and isinstance(loaded, dict) and loaded.get("configOptions"):
+                if kind in (*ACP, "agy", "hermes-acp") and isinstance(loaded, dict) and loaded.get("configOptions"):
                     for method, params in session_settings(
                             kind, {"sessionId": self.session, **loaded},
                             self.spec["model"], self.spec.get("effort"), fenced=self.fenced()):
@@ -642,7 +642,7 @@ class Agent:
         if not resumed:
             session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": servers})
             self.session = session["sessionId"]
-            if kind in (*ACP, "agy"):  # never run some other model than the one asked for
+            if kind in (*ACP, "agy", "hermes-acp"):  # never run some other model than the one asked for
                 for method, params in session_settings(kind, session, self.spec["model"], self.spec.get("effort"),
                                                        fenced=self.fenced()):
                     await self.request(method, params)
@@ -658,7 +658,7 @@ class Agent:
             "sessionId": self.session, "prompt": [{"type": "text", "text": text}]})
         self.flush()
         if isinstance(result, dict) and result.get("usage") and self._turn_usage is None:
-            self._record_turn_usage(result["usage"], used=None)
+            self._record_turn_usage(result["usage"], used=None)  # Hermes' per-turn totals land here too
         if self._turn_usage:
             for key in self._prior_usage:
                 self._prior_usage[key] += self._turn_usage[key]
