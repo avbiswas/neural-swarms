@@ -35,7 +35,7 @@ uv tool install neural-swarms   # or git+https://github.com/avbiswas/neural-swar
 neural-swarm init               # installs the skill and auto-configures logged-in CLIs
 ```
 
-`neural-swarm init` installs the `neural-swarm-god` skill and automatically configures any local CLIs you're already logged into (`claude`, `codex`, `agy`). Run `neural-swarm providers` only if you want to add an API-key provider or another login.
+`neural-swarm init` installs the `neural-swarm-god` skill and automatically configures any local CLIs you're already logged into (`claude`, `codex`, `agy`, `hermes-acp`). Run `neural-swarm providers` only if you want to add an API-key provider or another login.
 
 It runs on macOS, Linux and Windows. On Linux, also install bubblewrap (`sudo apt install bubblewrap`), so Claude Code and Codex agents run in a sandbox; see [Supported agents](#supported-agents).
 
@@ -198,12 +198,13 @@ Without one (Windows, Linux without bubblewrap, or a container that won't let it
 | Claude Code over ACP | `[claude-agent-acp]` | `ANTHROPIC_API_KEY` |
 | Codex over ACP | `[codex-acp]` | `OPENAI_API_KEY` |
 | Antigravity (`agy`) over ACP | `[agy, acp]` | your Google login |
+| Hermes Agent over ACP | `[hermes-acp]` | your Hermes config (`hermes acp --setup`) |
 
 Set up the ones you want before you launch:
 
 ```bash
 neural-swarm providers                    # what's configured, and pick some to set up
-neural-swarm providers add claude codex   # or name them: claude, codex, claude-acp, codex-acp, agy
+neural-swarm providers add claude codex   # or name them: claude, codex, claude-acp, codex-acp, agy, hermes-acp
 neural-swarm providers remove codex       # forget one, and its key
 ```
 
@@ -216,6 +217,8 @@ For the CLIs this checks that you're logged in, and starts the login if you aren
 ```bash
 npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp
 ```
+
+For Hermes, `model` is one of the ids Hermes offers (`hermes status` shows yours), like `nous:deepseek-v4.1-flash`; a bare model name works when Hermes offers it under one provider only. Hermes runs on your own `~/.hermes` (config, skills, logins), keeps its edit-approval mode on `ask` so the harness answers its permission cards, and reports each turn's token usage with the turn's result.
 
 Things to know:
 

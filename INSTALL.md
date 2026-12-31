@@ -20,7 +20,7 @@ Instructions for a coding agent (Claude Code, Codex, Antigravity, Cursor, neural
    ```sh
    neural-swarm init
    ```
-   This installs the `neural-swarm-god` skill for Claude Code (`~/.claude/skills`) and agent CLIs (`~/.agents/skills`), and automatically configures any already-logged-in local CLIs (`claude`, `codex`, `agy`).
+   This installs the `neural-swarm-god` skill for Claude Code (`~/.claude/skills`) and agent CLIs (`~/.agents/skills`), and automatically configures any already-logged-in local CLIs (`claude`, `codex`, `agy`, `hermes-acp`).
 
 3. **Linux sandbox check (Linux only):**
    If running on Linux and `command -v bwrap` is missing, let the user know they should install bubblewrap (`sudo apt install bubblewrap` or `sudo dnf install bubblewrap`) so Claude Code and Codex agents run inside an OS sandbox.
@@ -30,4 +30,4 @@ Instructions for a coding agent (Claude Code, Codex, Antigravity, Cursor, neural
    - **Never ask the user for API keys or handle API keys yourself.**
    - If at least one provider shows `✓`, tell the user which agents are ready and share an example prompt they can use right away:
      > "Use a neural-swarm with two Claude Code agents to review and improve this repo."
-   - If no provider shows `✓`, ask the user to run `neural-swarm providers add <name>` (e.g. `claude`, `codex`, `agy`, `neural-code`) in their own terminal.
+   - If no provider shows `✓`, ask the user to run `neural-swarm providers add <name>` (e.g. `claude`, `codex`, `agy`, `hermes-acp`, `neural-code`) in their own terminal.

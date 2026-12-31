@@ -28,7 +28,7 @@ launch it; the harness runs it.
    (✓) and the `command` for each. Use what the user asked for; otherwise pick
    from the configured ones. If none is, or the one they want isn't, run
    `neural-swarm init` once (it auto-configures already-logged-in `claude`, `codex`,
-   and `agy` CLIs), or ask the user to run `neural-swarm providers add <name>` in
+   `agy` and `hermes-acp` CLIs), or ask the user to run `neural-swarm providers add <name>` in
    their own terminal. Never ask for an API key or handle one yourself.
 2. **Design the agents.** At least 2. Give each a distinct role, so no two
    agents do the same job. Prefer few, well-defined agents over many vague ones.
