@@ -146,6 +146,8 @@ def check_links(config: SwarmConfig) -> list[str]:
                 problems.append(f"{agent.id}: has policies, but there is no top-level 'policies:' section")
         if config.templates:
             problems.append("templates need policies: only an agent with a spawn grant can create one")
+        if config.swarm.worktrees:
+            problems.append("swarm.worktrees needs policies granting `write: [project]` or `worktree: true`")
     else:
         # Once policies exist, nobody gets permissions by default: each agent says what it has.
         for agent in [*config.agents, *config.templates]:

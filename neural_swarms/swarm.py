@@ -49,7 +49,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from . import providers
-from .config import PROJECT, Caps, grants, load, starters, total_budget
+from .config import PROJECT, Caps, grants, load, rights, starters, total_budget
 from .home import HEARTBEAT, HOME, LOCK, LOG, REQUESTS, RUNS
 from .permissions import respond
 from .sandbox import ACP, SANDBOXED, adapter_env, auth_method, home as adapter_home, session_settings, write_roots
@@ -59,6 +59,7 @@ from .sandbox import usage as adapter_usage
 from .sandbox import adapter as adapter_of
 from .sandbox import wrap as sandbox_wrap
 from .validate import validate
+from .worktrees import apply_worktree, check_git_repo, create_worktree, remove_worktree, worktree_changes, worktree_diff
 
 HERE = Path(__file__).resolve().parent  # where this package is installed
 WINDOWS = sys.platform == "win32"
@@ -130,14 +131,19 @@ def launch(path, caps=None, text=None, project=None):
     problems = validate(config, caps, base=path.parent if path.is_file() else None) + providers.problems(config)
     project = Path(project).resolve() if project else None
     writers = [i for i, g in grants(config).items() if PROJECT in g["write"]]
-    writers += [t.id for t in config.templates if any(
-        PROJECT in (config.policies or {}).get(p).write for p in t.policies or [] if (config.policies or {}).get(p))]
+    writers += [t.id for t in config.templates if PROJECT in rights(config, t.policies)["write"]]
+    need_wt = (any(g.get("worktree") for g in grants(config).values()) or config.swarm.worktrees
+               or any(rights(config, t.policies)["worktree"] for t in config.templates))
     if project and not project.is_dir():
         problems.append(f"--project {project}: no such folder")
     elif project and project.is_relative_to(HOME):
         problems.append(f"--project {project}: that's inside {HOME}")
     if writers and not project:
         problems.append(f"{', '.join(writers)} may write the project, but no --project was given")
+    if need_wt and project and project.is_dir():
+        wt_err = check_git_repo(project)
+        if wt_err:
+            problems.append(wt_err)
     if problems:
         raise ValueError("\n".join(problems))
 
@@ -180,14 +186,24 @@ def launch(path, caps=None, text=None, project=None):
         (run / "renderer.html").write_text(page)
     menu = {t["id"]: t for t in frozen["templates"]}
     ids = [a.id for a in config.agents]
+    wt_map = {}
+    if need_wt:
+        (run / "worktrees").mkdir(exist_ok=True)
+    for agent in config.agents:
+        if can[agent.id].get("worktree") and project:
+            wt_map[agent.id] = create_worktree(project, run / "worktrees" / agent.id)
+    if wt_map:
+        (run / "worktrees.json").write_text(json.dumps({"project": str(project), "worktrees": wt_map}, indent=2))
     for agent, spec in zip(config.agents, frozen["agents"]):
         if agent.prompt_file:
             spec["prompt"] = (path.parent / agent.prompt_file).read_text()
             spec["prompt_file"] = None
+        wt_path = wt_map[agent.id]["path"] if agent.id in wt_map else None
+        spec["worktree"] = wt_path
         spec["prompt"] = spec["prompt"].rstrip() + "\n\n" + where_things_are(
             run, agent.id, ids, config.swarm.shared, can[agent.id], frozen["start"], menu, project=project,
-            private=config.swarm.private) + in_the_world(config.environment and config.environment.name)
-        spec["cwd"] = str(project) if PROJECT in can[agent.id]["write"] else None
+            private=config.swarm.private, worktree=wt_path, worktrees=wt_map) + in_the_world(config.environment and config.environment.name)
+        spec["cwd"] = wt_path or (str(project) if PROJECT in can[agent.id]["write"] else None)
         (run / "agents" / agent.id).mkdir(parents=True)
         spec["adapter"] = adapter_of(agent.command)  # what it is, before setup wraps the command
         spec["sandbox"] = sandbox_backend() if spec["adapter"] in SANDBOXED else None  # what fences it, if anything
@@ -212,7 +228,7 @@ def hiding(run, me, can, private):
     reads, and the message-board channels its grant may read. Hiding whole folders, not a list of
     files, also covers agents spawned later."""
     run = Path(run).resolve()
-    readable = [] if private else [run / "agents"]
+    readable = [] if private else [run / "agents"] + ([run / "worktrees"] if (run / "worktrees").is_dir() else [])
     readable += [run / "shared" / name for name in can.get("read", [])]
     readable += [run / "board" / ch for ch in can.get("channels", [])]
     # Its own error log: the harness hands it over as stderr, and Node won't even start if it
@@ -268,14 +284,21 @@ def in_the_world(name):
                       "send_message, use its tools. Everything you need to know about it, its tools tell you."])
 
 
-def where_things_are(run, me, team, shared, can, start, templates, parent=None, project=None, private=False):
+def where_things_are(run, me, team, shared, can, start, templates, parent=None, project=None, private=False,
+                     worktree=None, worktrees=None):
     """The part of every prompt the harness writes: where things are, and who you may talk to.
 
     team: every agent that exists now. can: this agent's grants. templates: what may be
     spawned, by id. parent: who created this agent, if it was spawned. project: the user's folder."""
     others = [a for a in team if a != me]
+    worktrees = worktrees or {}
     lines = ["## Where things are (added by the harness)", ""]
-    if project and PROJECT in can["write"]:
+    if worktree:
+        lines += [f"You are `{me}`. Your working directory is your own isolated git worktree of {project}/ at {worktree}/.",
+                  "Edit files and run tests freely here: your changes won't collide with teammates, and the user's",
+                  "working tree stays untouched until your diff is applied. Don't commit, push, or touch .git.",
+                  f"Your scratch folder (notes, drafts) is {run / 'agents' / me}/."]
+    elif project and PROJECT in can["write"]:
         lines += [f"You are `{me}`. Your working directory is the user's project, {project}/ - you edit it",
                   "directly: these are the user's real files, and your changes are the result. Work like a careful",
                   "engineer in someone's repo: change what the task needs, keep the style, run the tests. Don't",
@@ -295,7 +318,9 @@ def where_things_are(run, me, team, shared, can, start, templates, parent=None, 
         lines += [f"- `{o}`" for o in others]
     else:
         lines += ["", "Your teammates. You can read their folders, not write in them:"]
-        lines += [f"- `{o}`: {run / 'agents' / o}/" for o in others]
+        for o in others:
+            wt_note = f" · worktree: {worktrees[o]['path']}/" if o in worktrees else ""
+            lines.append(f"- `{o}`: {run / 'agents' / o}/{wt_note}")
     if [s for s in shared if s in readable]:
         lines += ["", "Shared folders you can read:" if private else "Shared folders - everyone can read them:"]
         lines += [f"- {run / 'shared' / name}/" + (" (you can write here)" if name in can["write"] else " (read only for you)")
@@ -1227,8 +1252,11 @@ class PostOffice:
         self.templates = {t["id"]: t for t in swarm.get("templates") or []}
         self.shared = (swarm.get("swarm") or {}).get("shared") or []
         self.channels = (swarm.get("swarm") or {}).get("channels") or []
+        self.worktrees_enabled = bool((swarm.get("swarm") or {}).get("worktrees"))
         self.private = bool((swarm.get("swarm") or {}).get("private"))
         self.project = swarm.get("project")
+        wt_file = run / "worktrees.json"
+        self.worktrees = (json.loads(wt_file.read_text()).get("worktrees") or {}) if wt_file.exists() else {}
         self.max_agents = swarm.get("max_agents") or 8
         world = swarm.get("environment")
         self.env_name = world["name"] if world else None
@@ -1356,12 +1384,15 @@ class PostOffice:
         agent.depth = spawn["depth"] if spawn and not agent.parent else agent.depth
 
     def raw(self, policy_names):
-        """config.rights() on the frozen policies: send, write, spawn, network, read, channels, subscribe."""
-        send, write, read, channels, subscribe, spawn, network = set(), set(), set(), set(), set(), None, True
+        """config.rights() on the frozen policies: send, write, spawn, network, read, channels, subscribe, worktree."""
+        send, write, read, channels, subscribe, spawn, worktree, network = set(), set(), set(), set(), set(), None, False, True
         for name in policy_names or []:
             policy = self.policies.get(name) or {}
             send |= set(policy.get("send") or [])
             write |= set(policy.get("write") or [])
+            if policy.get("worktree"):
+                worktree = True
+                write.add(PROJECT)
             read |= set(policy.get("read") or []) | set(policy.get("write") or [])
             subscribe |= set(policy.get("subscribe") or [])
             channels |= set(policy.get("channels") or []) | set(policy.get("subscribe") or [])
@@ -1371,7 +1402,7 @@ class PostOffice:
                 spawn = spawn or {"templates": set(), "max": 0, "depth": 0}
                 spawn["templates"] |= set(s["templates"])
                 spawn["max"], spawn["depth"] = max(spawn["max"], s["max"]), max(spawn["depth"], s["depth"])
-        return send, write, spawn, network, read, channels, subscribe
+        return send, write, spawn, network, read, channels, subscribe, worktree
 
     # ---- spawning
 
@@ -1402,32 +1433,43 @@ class PostOffice:
                                  "text": f"spawn_agent({envelope.get('spawn')}, {name}) was refused: {why}", "wake": True})
             return
         # Its rights: what its template's policies say, cut down to what its creator has.
-        send, write, sub, network, read, channels, subscribe = self.raw(template.get("policies"))
+        send, write, sub, network, read, channels, subscribe, wt = self.raw(template.get("policies"))
         mine = self.grants[parent.id]
         my_ch = mine.get("channels", [])
         my_sub = mine.get("subscribe", [])
+        child_write = [f for f in [*self.shared, PROJECT] if f in write and f in mine["write"]]
+        child_wt = bool((wt or self.worktrees_enabled) and PROJECT in child_write and self.project)
         can = {"send": [i for i in self.agents if ("*" in send or i in send) and (i in mine["send"] or i == parent.id)],
-               "write": [f for f in [*self.shared, PROJECT] if f in write and f in mine["write"]], "spawn": None,
+               "write": child_write, "spawn": None,
                "network": network and mine.get("network", True),
                "read": [f for f in self.shared if f in mine.get("read", self.shared) and (f in read or not self.private)],
                "channels": [c for c in self.channels if c in my_ch and ("*" in channels or c in channels)],
-               "subscribe": [c for c in self.channels if c in my_sub and ("*" in subscribe or c in subscribe)]}
+               "subscribe": [c for c in self.channels if c in my_sub and ("*" in subscribe or c in subscribe)],
+               "worktree": child_wt}
         if parent.id not in can["send"]:
             can["send"].append(parent.id)  # it can always talk to whoever created it
         depth = min(sub["depth"], parent.depth - 1) if sub else 0
         if sub and depth >= 1:
             can["spawn"] = {"templates": sorted(sub["templates"] & set(grant["templates"])),
                             "max": min(sub["max"], grant["max"]), "depth": depth}
+        wt_path = None
+        if child_wt:
+            self.worktrees[name] = create_worktree(self.project, self.folder / "worktrees" / name)
+            wt_path = self.worktrees[name]["path"]
+            (self.folder / "worktrees.json").write_text(
+                json.dumps({"project": self.project, "worktrees": self.worktrees}, indent=2))
+        cwd = wt_path or (self.project if PROJECT in can["write"] else None)
         team = [*self.agents, name]
         spec = {**template, "id": name, "parent": parent.id, "template": template["id"],
                 "adapter": adapter_of(template["command"]),
                 "sandbox": sandbox_backend() if adapter_of(template["command"]) in SANDBOXED else None,
-                "command": setup(self.folder, name, template["command"], can, self.private,
-                                 project=self.project),
+                "worktree": wt_path,
+                "command": setup(self.folder, name, template["command"], can, self.private, project=cwd),
                 "prompt": template["prompt"].rstrip() + "\n\n" + where_things_are(
                     self.folder, name, team, self.shared, can, self.start, self.templates, parent=parent.id,
-                    project=self.project, private=self.private) + in_the_world(self.env_name),
-                "cwd": self.project if PROJECT in can["write"] else None}
+                    project=self.project, private=self.private, worktree=wt_path, worktrees=self.worktrees)
+                + in_the_world(self.env_name),
+                "cwd": cwd}
         parent.budget -= cost  # its budget comes out of its creator's
         parent.spawned += 1
         parent.children.append(name)
@@ -2108,6 +2150,12 @@ async def run_swarm(run_id):
             log(db, None, "project_changes", path=before["path"],
                 added=sorted(set(after) - set(old)), deleted=sorted(set(old) - set(after)),
                 modified=sorted(f for f in set(old) & set(after) if old[f] != after[f]))
+        if (run / "worktrees.json").exists():
+            wt_data = json.loads((run / "worktrees.json").read_text())
+            wt_summary = {}
+            for aid, info in (wt_data.get("worktrees") or {}).items():
+                wt_summary[aid] = {**info, **worktree_changes(info["path"])}
+            log(db, None, "worktree_changes", project=wt_data.get("project"), worktrees=wt_summary)
         outcome = "stopped" if stopped else "out of budget" if office.halted else "quiescent"
         log(db, None, "run_done", stopped=stopped, outcome=outcome,
             tokens=sum(a.tokens for a in office.agents.values()), cost=round(spent, 6))
@@ -2230,6 +2278,12 @@ def describe(type_, data):
         n = len(data["added"]) + len(data["modified"]) + len(data["deleted"])
         return f"\033[1m{n} files changed in {data['path']}\033[0m" + "".join(
             f"\n  {m} {f}" for m, key in (("+", "added"), ("~", "modified"), ("-", "deleted")) for f in data[key])
+    if type_ == "worktree_changes":
+        lines = ["\033[1mworktrees:\033[0m"]
+        for aid, info in (data.get("worktrees") or {}).items():
+            a, m, d = len(info.get("added") or []), len(info.get("modified") or []), len(info.get("deleted") or [])
+            lines.append(f"  {aid}: +{a} ~{m} -{d} ({info.get('path')})")
+        return "\n".join(lines)
     if type_ == "run_done":
         spent = f" · {data.get('tokens', 0):,} tokens · ${data['cost']:.3f}" if data.get("cost") else ""
         outcome = data.get("outcome") or ("stopped" if data["stopped"] else "quiescent")
@@ -2294,6 +2348,8 @@ def summary(run_id):
                 errors.append(who)
             elif type_ == "project_changes":
                 out["project"] = data
+            elif type_ == "worktree_changes":
+                out["worktrees"] = data
             elif type_ == "run_done":
                 out.update(state="finished", outcome=data.get("outcome") or ("stopped" if data["stopped"] else "quiescent"),
                            tokens=data.get("tokens"), cost=data.get("cost"))
@@ -2344,6 +2400,15 @@ def show(info):
                   [("-", f) for f in changes["deleted"]]
         lines.append(f"  changed in {changes['path']}:" if changed else f"  nothing changed in {changes['path']}")
         lines += [f"    {mark} {f}" for mark, f in changed]
+    wt = info.get("worktrees")
+    if wt and wt.get("worktrees"):
+        lines.append("  worktrees:")
+        for aid, w in wt["worktrees"].items():
+            changed = [("+", f) for f in w.get("added") or []] + [("~", f) for f in w.get("modified") or []] + \
+                      [("-", f) for f in w.get("deleted") or []]
+            counts = f"+{len(w.get('added') or [])} ~{len(w.get('modified') or [])} -{len(w.get('deleted') or [])}"
+            lines.append(f"    {aid} ({counts}) · `neural-swarm diff {info['id']} {aid}`")
+            lines += [f"      {mark} {f}" for mark, f in changed[:12]]
     if info.get("url"):
         lines.append(f"  {info['url']}")
     return "\n".join(lines)
@@ -2439,6 +2504,72 @@ def drop_operator(run, agent, text, sender="user", interrupt=False):
     temp.write_text(json.dumps(envelope))
     temp.rename(folder / f"{client_id}.json")
     return client_id
+
+
+def worktrees_info(run_id):
+    """Return {project, worktrees: {agent_id: {path, exists, carried_dirty, added, modified, deleted}}}."""
+    if not run_id or "/" in run_id or run_id.startswith(".") or not (RUNS / run_id).is_dir():
+        raise ValueError(f"no run named {run_id}")
+    wt_file = RUNS / run_id / "worktrees.json"
+    if not wt_file.exists():
+        return {"project": None, "worktrees": {}}
+    data = json.loads(wt_file.read_text())
+    out = {}
+    for aid, info in (data.get("worktrees") or {}).items():
+        exists = Path(info["path"]).is_dir()
+        out[aid] = {**info, "exists": exists, **(worktree_changes(info["path"]) if exists else {"added": [], "modified": [], "deleted": []})}
+    return {"project": data.get("project"), "worktrees": out}
+
+
+def diff_run(run_id, agent=None):
+    """Unified git diff of one agent's worktree (or all agents if agent is None)."""
+    info = worktrees_info(run_id)
+    wts = info["worktrees"]
+    if not wts:
+        raise ValueError(f"{run_id} has no worktrees")
+    if agent is not None:
+        if agent not in wts:
+            raise ValueError(f"no worktree for agent {agent!r} in {run_id} (have: {', '.join(sorted(wts))})")
+        if not wts[agent]["exists"]:
+            raise ValueError(f"worktree for {agent} was already cleaned")
+        return worktree_diff(wts[agent]["path"])
+    parts = []
+    for aid, w in wts.items():
+        if not w["exists"]:
+            continue
+        patch = worktree_diff(w["path"])
+        if patch:
+            parts.append(f"=== {aid} ===\n{patch}")
+    return "\n".join(parts)
+
+
+def apply_run(run_id, agent):
+    """Apply one agent's worktree changes onto the run's --project directory (unstaged for review)."""
+    info = worktrees_info(run_id)
+    wts = info["worktrees"]
+    if not wts or not info["project"]:
+        raise ValueError(f"{run_id} has no worktrees")
+    if agent not in wts:
+        raise ValueError(f"no worktree for agent {agent!r} in {run_id} (have: {', '.join(sorted(wts))})")
+    if not wts[agent]["exists"]:
+        raise ValueError(f"worktree for {agent} was already cleaned")
+    return apply_worktree(wts[agent]["path"], info["project"])
+
+
+def clean_run(run_id):
+    """Remove all detached git worktrees created for `run_id`."""
+    info = worktrees_info(run_id)
+    wts = info["worktrees"]
+    if not wts or not info["project"]:
+        return []
+    removed = []
+    for aid, w in wts.items():
+        if remove_worktree(info["project"], w["path"]):
+            removed.append(aid)
+    wt_root = RUNS / run_id / "worktrees"
+    if wt_root.is_dir() and not any(wt_root.iterdir()):
+        wt_root.rmdir()
+    return removed
 
 
 def drop_board_post(run, channel, text, thread_id=None, sender="user", mentions=None):
@@ -2704,6 +2835,14 @@ def main():
     p.add_argument("channel", nargs="?", help="optional channel filter")
     p.add_argument("--thread", type=int, default=None, help="optional thread #id filter")
     p.add_argument("--json", action="store_true")
+    p = commands.add_parser("diff")
+    p.add_argument("id", help="run id")
+    p.add_argument("agent", nargs="?", help="optional agent id (omit for all worktrees)")
+    p = commands.add_parser("apply")
+    p.add_argument("id", help="run id")
+    p.add_argument("agent", help="agent id whose worktree changes to apply to --project")
+    p = commands.add_parser("clean")
+    p.add_argument("id", help="run id whose worktrees to remove")
     commands.add_parser("ls")
     commands.add_parser("stop").add_argument("id")
     commands.add_parser("up").add_argument("--port", type=int, default=8642)
@@ -2841,6 +2980,34 @@ def main():
             for p in data["posts"]:
                 th = f" (re [#{p['thread_id']}])" if p["thread_id"] else ""
                 print(f"[#{p['id']}] #{p['channel']}{th} {p['author']}: {p['text']}")
+    elif args.command == "diff":
+        try:
+            out_diff = diff_run(args.id, agent=args.agent)
+        except ValueError as bad:
+            sys.exit(str(bad))
+        if out_diff:
+            print(out_diff, end="" if out_diff.endswith("\n") else "\n")
+        else:
+            print("no changes")
+    elif args.command == "apply":
+        try:
+            res = apply_run(args.id, args.agent)
+        except ValueError as bad:
+            sys.exit(f"not applied: {bad}")
+        if not res["applied"]:
+            print(f"{args.agent}: nothing to apply")
+        else:
+            ch = res["changes"]
+            print(f"applied {args.agent}: +{len(ch['added'])} ~{len(ch['modified'])} -{len(ch['deleted'])}")
+            for mark, key in (("+", "added"), ("~", "modified"), ("-", "deleted")):
+                for f in ch[key]:
+                    print(f"  {mark} {f}")
+    elif args.command == "clean":
+        try:
+            removed = clean_run(args.id)
+        except ValueError as bad:
+            sys.exit(str(bad))
+        print(f"cleaned worktrees: {', '.join(removed)}" if removed else "no worktrees to clean")
     elif args.command == "ls":
         ls()
     elif args.command == "stop":

@@ -82,6 +82,10 @@ launch it; the harness runs it.
    `neural-swarm post <id> <channel> "<text>"` posts to a running swarm's
    message board (`--thread N` to reply in a thread; `@agent` wakes them);
    `neural-swarm board <id> [channel]` prints the board.
+   For worktree swarms: `neural-swarm diff <id> [agent]` inspects patches,
+   `neural-swarm apply <id> <agent>` applies the winning agent's changes into
+   the project (unstaged, ready to review or merge into one commit), and
+   `neural-swarm clean <id>` removes the run's worktrees.
    `neural-swarm stop <id>` stops it early if the user asks.
 
 ## The file
@@ -93,10 +97,12 @@ goal: "The problem, in the user's words"
 policies:                          # optional: named permissions (see "Who talks to whom")
   lead:   {send: ["*"], write: [story], channels: ["*"], subscribe: [bugs]}
   writer: {send: [], write: [story], channels: [general, bugs]}
+  coder:  {worktree: true, channels: [general, bugs]}  # isolated git worktree of --project
 
 swarm:
   shared: [story]                  # optional: folders every agent can read
   channels: [general, bugs]        # optional: shared message-board channels (Slack-like threads & @mentions)
+  worktrees: false                 # optional: true = every write: [project] agent gets an isolated git worktree
   start: [editor]                  # optional: who starts at t=0 (default: everyone)
   budget_tokens: 300000            # optional: the whole swarm's limit (default: agents' budgets added up)
   private: false                   # optional: true = agents can't read each other's folders
@@ -166,6 +172,11 @@ once. Use it when one agent should hand out the work: start only that one.
   (`"*"` for all). Regular posts are passive ($0 wake cost); `@mention` wakes
   named teammates and `thread_id` replies wake thread participants.
 - `subscribe`: channels where every new post wakes this agent automatically.
+- `worktree: true`: gives the agent its own detached git worktree of `--project`
+  (implies `write: [project]`), carrying over any uncommitted edits. Zero
+  branches created; review with `diff`, apply the winner with `apply`, and
+  remove with `clean`. Use this whenever multiple agents edit the same repo in
+  parallel so they never overwrite each other.
 - `read`: shared folders it may read, when the swarm is private (see below).
 - `network: false`: no internet. Agents have it by default; turn it off when
   an agent must work only from what it's given. Writes stay fenced either way.

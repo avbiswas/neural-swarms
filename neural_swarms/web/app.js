@@ -223,6 +223,7 @@ async function route() {
   if (rest[0] === "agent" && rest[1]) showAgent(decodeURIComponent(rest[1]), Number(new URLSearchParams(query).get("at")) || null);
   else if (rest[0] === "file" && rest[1]) showFile(decodeURIComponent(rest.slice(1).join("/")));
   else if (rest[0] === "board") showBoard(rest[1] ? decodeURIComponent(rest[1]) : null);
+  else if (rest[0] === "worktrees") showWorktrees(rest[1] ? decodeURIComponent(rest[1]) : null);
   else if (rest[0] === "feed") showFeed();
   else showOverview();
 }
@@ -242,6 +243,7 @@ function onKey(key) {  // also called for keys pressed inside the feed's screen
   if (key === "Escape") go("");
   if (key === "f") go("/feed");
   if (key === "b" && (S.swarm?.swarm?.channels || []).length) go("/board");
+  if (key === "w" && hasWorktrees()) go("/worktrees");
   if (S.view?.kind === "feed" && key === "l") showLogs(!logsOn);
   if (S.view?.kind === "feed" && key === " ") play(S.view.ctx);
   const n = Number(key.trim() || NaN);
@@ -284,6 +286,7 @@ async function openRun(runId) {
   $("overview-link").onclick = () => go("");
   $("feed-link").onclick = () => go("/feed");
   $("board-link").onclick = () => go("/board");
+  $("worktrees-link").onclick = () => go("/worktrees");
   try { S.swarm = await (await fetch(`/api/runs/${enc(runId)}/file?path=swarm.json`)).json(); } catch { S.swarm = null; }
   (S.swarm?.agents || []).forEach((a) => agentFor(a.id));
   S.source = new EventSource(`/api/runs/${enc(runId)}/events`);
@@ -308,6 +311,7 @@ function drawVitals() {
   $("crumbs").innerHTML = `<a href="#/">runs</a><span class="sep">/</span><a class="here" href="#/run/${enc(S.runId)}">${esc(S.runId)}</a>` +
     (S.view?.kind === "feed" ? `<span class="sep">/</span><span class="here">feed</span>` : "") +
     (S.view?.kind === "board" ? `<span class="sep">/</span><span class="here">board</span>` : "") +
+    (S.view?.kind === "worktrees" ? `<span class="sep">/</span><span class="here">worktrees</span>` : "") +
     (S.view?.kind === "agent" ? `<span class="sep">/</span><span class="here">${esc(S.view.name)}</span>` : "") +
     (S.view?.kind === "file" ? `<span class="sep">/</span><span class="here">${esc(S.view.path)}</span>` : "");
   $("vitals").innerHTML = `<span class="state ${state}">${state}</span><span><b>${clock(secs)}</b></span>
@@ -326,12 +330,19 @@ function bar(used, budget, color, w) {
          `<span class="bar-n ${over ? "over" : ""}">${k(used)}/${k(budget)}</span>`;
 }
 
+function hasWorktrees() {
+  return Boolean(S.swarm?.swarm?.worktrees || (S.swarm?.agents || []).some((a) => a.worktree)
+                 || Object.values(S.swarm?.grants || {}).some((g) => g.worktree));
+}
+
 function drawRail() {
   const channels = S.swarm?.swarm?.channels || [];
   $("overview-link").classList.toggle("on", S.view?.kind === "overview");
   $("feed-link").classList.toggle("on", S.view?.kind === "feed");
   $("board-link").hidden = !channels.length;
   $("board-link").classList.toggle("on", S.view?.kind === "board");
+  $("worktrees-link").hidden = !hasWorktrees();
+  $("worktrees-link").classList.toggle("on", S.view?.kind === "worktrees");
   $("rail-agents").innerHTML = S.order.map((n, i) => {
     const a = S.agents[n];
     const on = S.view?.kind === "agent" && S.view.name === n;
@@ -1164,6 +1175,59 @@ function drawBoard() {
   } else {
     tag.hidden = true;
   }
+}
+
+// ------------------------------------------------------------------ worktrees
+
+async function showWorktrees(selected) {
+  S.view = { kind: "worktrees", agent: selected || null };
+  $("stage").innerHTML = `<div class="page">
+    <div class="board-head"><h1>Worktrees</h1><div class="board-tabs" id="wt-tabs"></div></div>
+    <div id="wt-body"><p class="ra-now">loading…</p></div>
+  </div>`;
+  drawRail(); drawVitals();
+  await drawWorktrees();
+}
+
+async function drawWorktrees() {
+  if (S.view?.kind !== "worktrees" || !$("wt-tabs")) return;
+  const info = await (await fetch(`/api/runs/${enc(S.runId)}/worktrees`)).json();
+  if (S.view?.kind !== "worktrees") return;
+  const ids = Object.keys(info.worktrees || {});
+  if (!ids.length) {
+    $("wt-tabs").innerHTML = "";
+    $("wt-body").innerHTML = `<p class="ra-now">No worktrees in this run.</p>`;
+    return;
+  }
+  const active = (S.view.agent && ids.includes(S.view.agent)) ? S.view.agent : ids[0];
+  S.view.agent = active;
+  $("wt-tabs").innerHTML = ids.map((id) => {
+    const w = info.worktrees[id];
+    const n = (w.added?.length || 0) + (w.modified?.length || 0) + (w.deleted?.length || 0);
+    return `<button type="button" class="board-tab ${id === active ? "on" : ""}" data-wt="${esc(id)}">${esc(id)}<span>${n}</span></button>`;
+  }).join("");
+  $("wt-tabs").querySelectorAll(".board-tab").forEach((btn) => {
+    btn.onclick = () => { S.view.agent = btn.dataset.wt; drawWorktrees(); };
+  });
+  const w = info.worktrees[active];
+  const filesHtml = [
+    ...(w.added || []).map((f) => `<div class="wt-f add">+ ${esc(f)}</div>`),
+    ...(w.modified || []).map((f) => `<div class="wt-f mod">~ ${esc(f)}</div>`),
+    ...(w.deleted || []).map((f) => `<div class="wt-f del">- ${esc(f)}</div>`),
+  ].join("") || `<p class="ra-now">No changes yet in ${esc(active)}'s worktree.</p>`;
+  let diffText = "";
+  if (w.exists) {
+    try { diffText = await (await fetch(`/api/runs/${enc(S.runId)}/diff?agent=${enc(active)}`)).text(); } catch {}
+  }
+  if (S.view?.kind !== "worktrees" || S.view.agent !== active) return;
+  const diffHtml = diffText ? diffText.split("\n").map((ln) => {
+    const cls = ln.startsWith("+") && !ln.startsWith("+++") ? "add" : ln.startsWith("-") && !ln.startsWith("---") ? "del" : ln.startsWith("@@") ? "hunk" : "";
+    return `<span class="${cls}">${esc(ln)}</span>`;
+  }).join("\n") : "";
+  $("wt-body").innerHTML = `
+    <div class="wt-meta"><span><code>${esc(w.path)}</code></span><span>apply: <code>neural-swarm apply ${esc(S.runId)} ${esc(active)}</code></span></div>
+    <div class="wt-files">${filesHtml}</div>
+    ${diffHtml ? `<pre class="wt-diff">${diffHtml}</pre>` : ""}`;
 }
 
 // ------------------------------------------------------------------ one file

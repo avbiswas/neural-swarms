@@ -27,7 +27,7 @@ from . import swarm as swarm_mod
 from .home import RUNS
 
 PAGE = Path(__file__).resolve().parent / "web" / "index.html"
-PRIVATE = ("homes", "settings", ".operator", ".resuming", "board")  # internal folders/markers
+PRIVATE = ("homes", "settings", ".operator", ".resuming", "board", "worktrees")  # internal folders/markers
 ASSETS = {"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
 # A renderer is written by an agent and shows what agents said, so it gets no trust: an origin of
 # its own (it can't read this server's pages) and no network. It only hears what the Feed posts to it.
@@ -146,6 +146,15 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError:
                         return self.send('{"error": "bad thread_id"}', status=400)
                     return self.send(json.dumps(swarm_mod.read_board_posts(run_id, channel=ch, thread_id=tid)))
+                if what == "worktrees":
+                    return self.send(json.dumps(swarm_mod.worktrees_info(run_id)))
+                if what == "diff":
+                    ag = parse_qs(url.query).get("agent", [None])[0]
+                    try:
+                        patch = swarm_mod.diff_run(run_id, agent=ag)
+                    except ValueError as bad:
+                        return self.send(json.dumps({"error": str(bad)}), status=400)
+                    return self.send(patch[:MAX_FILE], "text/plain; charset=utf-8")
                 if what == "file":
                     path = inside(run_id, parse_qs(url.query).get("path", [""])[0])
                     if not path:

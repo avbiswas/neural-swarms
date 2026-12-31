@@ -56,6 +56,7 @@ class AgentConfig(Strict):
 class SwarmSettings(Strict):
     shared: list[Name] = []  # folders every agent can read (and write, unless policies say otherwise)
     channels: list[Name] = []  # shared message-board channels (e.g. [general, findings, bugs])
+    worktrees: bool = False  # true: every agent with write: [project] gets its own isolated git worktree
     start: list[Name] | None = Field(None, min_length=1)  # who gets a prompt at t=0; default: everyone
     # Tokens the whole swarm may use. Default: the agents' budgets added up. Set it lower and
     # the agents share a pool: each still has its own limit, and all of them stop at this one.
@@ -77,6 +78,7 @@ class Policy(Strict):
     read: list[Name] = []  # shared folders it may read, when swarm.private is on (otherwise all)
     channels: list[str] = []  # message-board channels it may read and post to, or "*" for all
     subscribe: list[str] = []  # channels where every new post wakes this agent (implies access)
+    worktree: bool = False  # isolated git worktree of --project (implies write: [project])
     spawn: Spawn | None = None  # may create agents from templates (spawn_agent)
     network: bool | None = None  # internet: on unless one of its policies says false
 
@@ -131,14 +133,17 @@ def rights(config, policy_names):
     """What a list of policies grants, before expanding names:
     {"send": set of ids or "*", "write": set of folders, "spawn": {"templates", "max", "depth"} or None,
      "read": set of folders, "channels": set of channel names or "*", "subscribe": set or "*",
-     "network": bool}."""
-    send, write, read, channels, subscribe, spawn, network = set(), set(), set(), set(), set(), None, True
+     "worktree": bool, "network": bool}."""
+    send, write, read, channels, subscribe, spawn, worktree, network = set(), set(), set(), set(), set(), None, False, True
     for name in policy_names or []:
         policy = (config.policies or {}).get(name)
         if not policy:
             continue  # validate() reports it
         send |= set(policy.send)
         write |= set(policy.write)
+        if policy.worktree:
+            worktree = True
+            write.add(PROJECT)
         read |= set(policy.read) | set(policy.write)
         subscribe |= set(policy.subscribe)
         channels |= set(policy.channels) | set(policy.subscribe)
@@ -149,7 +154,7 @@ def rights(config, policy_names):
             spawn["max"] = max(spawn["max"], policy.spawn.max)
             spawn["depth"] = max(spawn["depth"], policy.spawn.depth)
     return {"send": send, "write": write, "read": read, "channels": channels, "subscribe": subscribe,
-            "spawn": spawn, "network": network}
+            "worktree": worktree, "spawn": spawn, "network": network}
 
 
 def expand(config, policy_names, me, ids):
@@ -158,10 +163,12 @@ def expand(config, policy_names, me, ids):
     spawn = r["spawn"] and {**r["spawn"], "templates": sorted(r["spawn"]["templates"])}
     chs = [c for c in config.swarm.channels if "*" in r["channels"] or c in r["channels"]]
     subs = [c for c in config.swarm.channels if "*" in r["subscribe"] or c in r["subscribe"]]
+    write = [f for f in [*config.swarm.shared, PROJECT] if f in r["write"]]
+    wt = bool((r["worktree"] or config.swarm.worktrees) and PROJECT in write)
     return {"send": [i for i in ids if i != me and ("*" in r["send"] or i in r["send"])],
-            "write": [f for f in [*config.swarm.shared, PROJECT] if f in r["write"]], "spawn": spawn,
+            "write": write, "spawn": spawn,
             "read": [f for f in config.swarm.shared if f in r["read"] or not config.swarm.private],
-            "channels": chs, "subscribe": subs, "network": r["network"]}
+            "channels": chs, "subscribe": subs, "worktree": wt, "network": r["network"]}
 
 
 def grants(config):
@@ -174,7 +181,7 @@ def grants(config):
     if config.policies is None:  # no policies: everyone, everywhere, and nobody spawns
         return {i: {"send": [o for o in ids if o != i], "write": list(config.swarm.shared), "spawn": None,
                     "read": list(config.swarm.shared), "channels": list(config.swarm.channels), "subscribe": [],
-                    "network": True} for i in ids}
+                    "worktree": False, "network": True} for i in ids}
     return {a.id: expand(config, a.policies, a.id, ids) for a in config.agents}
 
 
