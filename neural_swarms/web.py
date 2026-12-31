@@ -27,7 +27,7 @@ from . import swarm as swarm_mod
 from .home import RUNS
 
 PAGE = Path(__file__).resolve().parent / "web" / "index.html"
-PRIVATE = ("homes", "settings", ".operator", ".resuming")  # internal folders/markers
+PRIVATE = ("homes", "settings", ".operator", ".resuming", "board")  # internal folders/markers
 ASSETS = {"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
 # A renderer is written by an agent and shows what agents said, so it gets no trust: an origin of
 # its own (it can't read this server's pages) and no network. It only hears what the Feed posts to it.
@@ -137,6 +137,15 @@ class Handler(BaseHTTPRequestHandler):
                 if what == "renderer":
                     default = "default" in parse_qs(url.query, keep_blank_values=True)
                     return self.send(renderer(run_id, default), "text/html; charset=utf-8", rules=RENDERER_RULES)
+                if what == "board":
+                    qs = parse_qs(url.query)
+                    ch = qs.get("channel", [None])[0]
+                    th = qs.get("thread_id", [None])[0]
+                    try:
+                        tid = int(th) if th is not None else None
+                    except ValueError:
+                        return self.send('{"error": "bad thread_id"}', status=400)
+                    return self.send(json.dumps(swarm_mod.read_board_posts(run_id, channel=ch, thread_id=tid)))
                 if what == "file":
                     path = inside(run_id, parse_qs(url.query).get("path", [""])[0])
                     if not path:
@@ -207,6 +216,33 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as bad:
                     return self.send(json.dumps({"error": str(bad)}), status=400)
                 return self.send(json.dumps({"ok": True, "ids": client_ids}))
+            if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "board":
+                run_id = parts[2]
+                if not (RUNS / run_id).is_dir() or "/" in run_id or run_id.startswith("."):
+                    return self.send('{"error": "no such run"}', status=404)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    return self.send('{"error": "bad Content-Length"}', status=400)
+                if length <= 0 or length > MAX_STEER:
+                    return self.send('{"error": "invalid body size"}', status=400)
+                try:
+                    body = json.loads(self.rfile.read(length))
+                except ValueError:
+                    return self.send('{"error": "invalid JSON"}', status=400)
+                if not isinstance(body, dict) or not isinstance(body.get("channel"), str):
+                    return self.send('{"error": "missing channel"}', status=400)
+                tid = body.get("thread_id")
+                if tid is not None and (not isinstance(tid, int) or isinstance(tid, bool)):
+                    return self.send('{"error": "thread_id must be an integer"}', status=400)
+                try:
+                    client_id = swarm_mod.post_board(
+                        run_id, body["channel"], body.get("text") or "",
+                        thread_id=tid, sender=body.get("from") or "user",
+                        mentions=body.get("mentions"))
+                except ValueError as bad:
+                    return self.send(json.dumps({"error": str(bad)}), status=400)
+                return self.send(json.dumps({"ok": True, "id": client_id}))
             self.send('{"error": "not found"}', status=404)
         except (BrokenPipeError, ConnectionResetError):
             pass

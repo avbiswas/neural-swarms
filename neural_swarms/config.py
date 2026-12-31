@@ -55,6 +55,7 @@ class AgentConfig(Strict):
 
 class SwarmSettings(Strict):
     shared: list[Name] = []  # folders every agent can read (and write, unless policies say otherwise)
+    channels: list[Name] = []  # shared message-board channels (e.g. [general, findings, bugs])
     start: list[Name] | None = Field(None, min_length=1)  # who gets a prompt at t=0; default: everyone
     # Tokens the whole swarm may use. Default: the agents' budgets added up. Set it lower and
     # the agents share a pool: each still has its own limit, and all of them stop at this one.
@@ -74,6 +75,8 @@ class Policy(Strict):
     send: list[str] = []  # agent ids it may start a conversation with, or "*" for everyone
     write: list[Name] = []  # shared folders it may write
     read: list[Name] = []  # shared folders it may read, when swarm.private is on (otherwise all)
+    channels: list[str] = []  # message-board channels it may read and post to, or "*" for all
+    subscribe: list[str] = []  # channels where every new post wakes this agent (implies access)
     spawn: Spawn | None = None  # may create agents from templates (spawn_agent)
     network: bool | None = None  # internet: on unless one of its policies says false
 
@@ -127,8 +130,9 @@ class Caps(BaseModel):
 def rights(config, policy_names):
     """What a list of policies grants, before expanding names:
     {"send": set of ids or "*", "write": set of folders, "spawn": {"templates", "max", "depth"} or None,
-     "read": set of folders, "network": bool}."""
-    send, write, read, spawn, network = set(), set(), set(), None, True
+     "read": set of folders, "channels": set of channel names or "*", "subscribe": set or "*",
+     "network": bool}."""
+    send, write, read, channels, subscribe, spawn, network = set(), set(), set(), set(), set(), None, True
     for name in policy_names or []:
         policy = (config.policies or {}).get(name)
         if not policy:
@@ -136,27 +140,32 @@ def rights(config, policy_names):
         send |= set(policy.send)
         write |= set(policy.write)
         read |= set(policy.read) | set(policy.write)
+        subscribe |= set(policy.subscribe)
+        channels |= set(policy.channels) | set(policy.subscribe)
         network = network and policy.network is not False
         if policy.spawn:
             spawn = spawn or {"templates": set(), "max": 0, "depth": 0}
             spawn["templates"] |= set(policy.spawn.templates)
             spawn["max"] = max(spawn["max"], policy.spawn.max)
             spawn["depth"] = max(spawn["depth"], policy.spawn.depth)
-    return {"send": send, "write": write, "read": read, "spawn": spawn, "network": network}
+    return {"send": send, "write": write, "read": read, "channels": channels, "subscribe": subscribe,
+            "spawn": spawn, "network": network}
 
 
 def expand(config, policy_names, me, ids):
     """rights() with names resolved against the agents that exist now (`*` = all of them)."""
     r = rights(config, policy_names)
     spawn = r["spawn"] and {**r["spawn"], "templates": sorted(r["spawn"]["templates"])}
+    chs = [c for c in config.swarm.channels if "*" in r["channels"] or c in r["channels"]]
+    subs = [c for c in config.swarm.channels if "*" in r["subscribe"] or c in r["subscribe"]]
     return {"send": [i for i in ids if i != me and ("*" in r["send"] or i in r["send"])],
             "write": [f for f in [*config.swarm.shared, PROJECT] if f in r["write"]], "spawn": spawn,
             "read": [f for f in config.swarm.shared if f in r["read"] or not config.swarm.private],
-            "network": r["network"]}
+            "channels": chs, "subscribe": subs, "network": r["network"]}
 
 
 def grants(config):
-    """What each agent may actually do: {id: {"send": [ids], "write": [folders], "spawn": ...}}.
+    """What each agent may actually do: {id: {"send": [ids], "write": [folders], "channels": [...], ...}}.
 
     The one place policies are expanded - the validator, the prompts, the
     sandbox settings and the post office all use this. Unknown names are
@@ -164,7 +173,8 @@ def grants(config):
     ids = [a.id for a in config.agents]
     if config.policies is None:  # no policies: everyone, everywhere, and nobody spawns
         return {i: {"send": [o for o in ids if o != i], "write": list(config.swarm.shared), "spawn": None,
-                    "read": list(config.swarm.shared), "network": True} for i in ids}
+                    "read": list(config.swarm.shared), "channels": list(config.swarm.channels), "subscribe": [],
+                    "network": True} for i in ids}
     return {a.id: expand(config, a.policies, a.id, ids) for a in config.agents}
 
 

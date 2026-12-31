@@ -33,6 +33,9 @@ def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> 
     for name, n in Counter(config.swarm.shared).items():
         if n > 1:
             problems.append(f"shared folder '{name}' is listed {n} times")
+    for name, n in Counter(config.swarm.channels).items():
+        if n > 1:
+            problems.append(f"channel '{name}' is listed {n} times in swarm.channels")
 
     if len(config.agents) > caps.max_agents:
         problems.append(f"{len(config.agents)} agents, but the cap is {caps.max_agents}")
@@ -166,18 +169,30 @@ def check_links(config: SwarmConfig) -> list[str]:
             for folder in policy.write:
                 if folder not in config.swarm.shared and folder != PROJECT:
                     problems.append(f"policy '{name}': write names '{folder}', which is not in swarm.shared")
+            for ch in policy.channels:
+                if ch != "*" and ch not in config.swarm.channels:
+                    problems.append(f"policy '{name}': channels names '{ch}', which is not in swarm.channels")
+            for ch in policy.subscribe:
+                if ch != "*" and ch not in config.swarm.channels:
+                    problems.append(f"policy '{name}': subscribe names '{ch}', which is not in swarm.channels")
 
     problems += check_spawning(config)
 
-    # Who can be woken: start from t=0 and follow who may message whom. Replies
-    # don't count - a reply only goes back to someone who is already running.
+    # Who can be woken: start from t=0 and follow who may message whom (or wake via a shared channel).
+    # Replies don't count - a reply only goes back to someone who is already running.
     can = grants(config)
+    by_channel = {}
+    for aid, grant in can.items():
+        for ch in grant.get("channels", []):
+            by_channel.setdefault(ch, []).append(aid)
     reached, todo = set(), [i for i in starters(config) if i in ids]
     while todo:
         agent = todo.pop()
         if agent not in reached:
             reached.add(agent)
             todo += can[agent]["send"]
+            for ch in can[agent].get("channels", []):
+                todo += by_channel.get(ch, [])
     for agent in config.agents:
         if agent.id not in reached:
             problems.append(f"{agent.id}: never runs - it isn't in swarm.start and no running agent may message it")
@@ -211,6 +226,11 @@ def check_spawning(config: SwarmConfig) -> list[str]:
             if theirs["write"] - mine["write"]:
                 problems.append(f"{where} '{name}' may write {', '.join(sorted(theirs['write'] - mine['write']))} "
                                 f"and {parent.id} may not")
+            if "*" in theirs["channels"] and "*" not in mine["channels"]:
+                problems.append(f"{where} '{name}' has access to all channels and {parent.id} doesn't")
+            elif "*" not in mine["channels"] and (theirs["channels"] - mine["channels"]):
+                extra = theirs["channels"] - mine["channels"]
+                problems.append(f"{where} '{name}' may use channel(s) {', '.join(sorted(extra))} and {parent.id} may not")
             if theirs["network"] and not mine["network"]:
                 problems.append(f"{where} '{name}' has network access and {parent.id} doesn't")
             if theirs["spawn"]:

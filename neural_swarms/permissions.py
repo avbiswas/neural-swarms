@@ -23,7 +23,7 @@ EDITS = ("edit", "delete", "move")
 CONTENT_FIELDS = ("content", "new_string", "old_string", "new_source", "edits", "changes", "patch")
 
 # The harness's own tools. ACP calls them kind "other"; Claude titles them mcp__swarm__send_message.
-SWARM_TOOL = re.compile(r"^(?:tool:\s*)?(?:mcp__swarm__|swarm[./:]\s*)?(send_message|spawn_agent)$", re.I)
+SWARM_TOOL = re.compile(r"^(?:tool:\s*)?(?:mcp__swarm__|swarm[./:]\s*)?(send_message|spawn_agent|board_post|board_read)$", re.I)
 
 # Programs that talk to a network, as a command word (best-effort: this is text matching).
 NETWORK_PROGRAMS = ("curl wget nc ncat netcat socat ssh scp sftp rsync ftp tftp telnet ping ping6 traceroute dig "
@@ -55,8 +55,8 @@ def decide(params, cwd, roots, network, world=None):
     call = params.get("toolCall", params)
     if call.get("name") == "call_mcp_tool" and isinstance(call.get("rawInput"), dict):
         server, tool = call["rawInput"].get("ServerName"), call["rawInput"].get("ToolName")
-        if server == "swarm" and tool in ("send_message", "spawn_agent"):
-            return True, "the swarm's own tool; the mailbox enforces who may send and spawn"
+        if server == "swarm" and tool in ("send_message", "spawn_agent", "board_post", "board_read"):
+            return True, "the swarm's own tool; the mailbox enforces who may send, spawn, and use the board"
         if world and server == world:
             return True, f"a tool of the {world} environment; its server enforces its rules"
         return False, f"unrecognised MCP tool ({server!r}/{tool!r}): refused"

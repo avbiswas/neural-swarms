@@ -95,6 +95,9 @@ def open_db(run_id):
     db.execute("""create table if not exists messages (
         id integer primary key, ts real, sender text, recipient text, client_id text,
         text text, expect_reply integer, in_reply_to integer, unique (sender, client_id))""")
+    db.execute("""create table if not exists board_posts (
+        id integer primary key, ts real, channel text, author text, thread_id integer,
+        text text, mentions text, client_id text, unique (author, client_id))""")
     return db
 
 
@@ -145,6 +148,10 @@ def launch(path, caps=None, text=None, project=None):
     shared = [run / "shared" / name for name in config.swarm.shared]
     for folder in shared:
         folder.mkdir(parents=True)
+    for ch in config.swarm.channels:
+        ch_dir = run / "board" / ch
+        ch_dir.mkdir(parents=True, exist_ok=True)
+        (ch_dir / "posts.json").write_text("[]")
 
     # Freeze what was launched: prompt files are read now, so later edits to
     # control/ can't change a run that already started. Every prompt also gets
@@ -201,11 +208,13 @@ def hiding(run, me, can, private):
     """What an agent may not read, and what it may read in there anyway. All of ~/.neural-swarms
     is hidden - other runs, launch requests, and in its own run the event log, the other agents'
     homes (their transcripts) and settings, the launched file with everyone's prompts - except
-    the agents' folders (only its own when the swarm is private) and the shared folders its grant
-    reads. Hiding whole folders, not a list of files, also covers agents spawned later."""
+    the agents' folders (only its own when the swarm is private), the shared folders its grant
+    reads, and the message-board channels its grant may read. Hiding whole folders, not a list of
+    files, also covers agents spawned later."""
     run = Path(run).resolve()
     readable = [] if private else [run / "agents"]
     readable += [run / "shared" / name for name in can.get("read", [])]
+    readable += [run / "board" / ch for ch in can.get("channels", [])]
     # Its own error log: the harness hands it over as stderr, and Node won't even start if it
     # can't look at the file its stderr goes to.
     readable.append(run / "logs" / f"{me}.stderr")
@@ -309,6 +318,17 @@ def where_things_are(run, me, team, shared, can, start, templates, parent=None, 
         lines += ["", ("You may start a conversation with: " + ", ".join(f"`{m}`" for m in may) + ".") if may
                   else "You don't start conversations.",
                   "You can always reply to a teammate who messages you (once per message: in the turn you read it, or later for a request you haven't answered yet)."]
+    channels = can.get("channels") or []
+    if channels:
+        subs = can.get("subscribe") or []
+        lines += ["", "## Shared message board", "",
+                  "Channels you can read and post to: " + ", ".join(f"`#{c}`" for c in channels) + ".",
+                  "Use `board_post(channel, text, thread_id?, mention?)` to share findings, failed attempts, or bugs,",
+                  "and `board_read(channel?, unread_only?, thread_id?)` to catch up without re-reading old posts.",
+                  "Regular posts are passive (they don't wake sleeping teammates). Mention `@name` (or pass `mention`)",
+                  "to wake specific teammates, or reply with `thread_id` to continue a thread."]
+        if subs:
+            lines.append("You are subscribed to " + ", ".join(f"`#{c}`" for c in subs) + " (new posts there wake you).")
     spawn = can.get("spawn")
     if spawn:
         lines += ["", "## Creating teammates", "",
@@ -592,9 +612,12 @@ class Agent:
             if not login:
                 raise RuntimeError("codex-acp needs OPENAI_API_KEY: run `neural-swarm providers add codex-acp`")
             await self.request("authenticate", {"methodId": login})
+        channels = self.grants.get("channels") or []
         mailbox = {"name": "swarm", "command": sys.executable, "env": [], "args": [
             str(HERE / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
-            "--status", str(self.status)] + (["--templates", ",".join(self.templates)] if self.templates else [])}
+            "--status", str(self.status)]
+            + (["--board", str(self.run / "board"), "--channels", ",".join(channels)] if channels else [])
+            + (["--templates", ",".join(self.templates)] if self.templates else [])}
         servers = [mailbox] + ([{"name": self.world, "command": sys.executable, "env": [], "args": self.world_args()}]
                                if self.world else [])
         resumed = False
@@ -800,10 +823,12 @@ class ClaudeAgent(Agent):
         self.decisions = self.folder / ".permissions.jsonl"  # the mailbox's approve answers, to log
         self.decided = len(self.decisions.read_text().splitlines()) if self.decisions.exists() else 0
         roots = write_roots(self.run, self.id, self.grants.get("write", []), self.spec.get("cwd"))
+        channels = self.grants.get("channels") or []
         mailbox = {"command": sys.executable, "args": [
             str(HERE / "mailbox.py"), "--me", self.id, "--outbox", str(self.outbox), "--team", ",".join(self.team),
             "--status", str(self.status), "--roots", os.pathsep.join(map(str, roots)), "--cwd", str(self.cwd)]
             + (["--network"] if self.grants.get("network") else [])
+            + (["--board", str(self.run / "board"), "--channels", ",".join(channels)] if channels else [])
             + (["--templates", ",".join(self.templates)] if self.templates else [])}
         servers = {"swarm": mailbox}
         if self.world:
@@ -817,6 +842,7 @@ class ClaudeAgent(Agent):
                 "--setting-sources", "project,local",  # the project's settings, not your own
                 "--mcp-config", self.mcp, "--strict-mcp-config",
                 "--allowedTools", "mcp__swarm__send_message,mcp__swarm__spawn_agent"
+                + (",mcp__swarm__board_post,mcp__swarm__board_read" if self.grants.get("channels") else "")
                 + (f",mcp__{self.world}" if self.world else ""),  # every tool of the environment
                 "--permission-mode", "default", "--permission-prompt-tool", "mcp__swarm__approve",
                 "--resume" if self.started else "--session-id", self.session]
@@ -1200,6 +1226,7 @@ class PostOffice:
         self.policies = swarm.get("policies") or {}
         self.templates = {t["id"]: t for t in swarm.get("templates") or []}
         self.shared = (swarm.get("swarm") or {}).get("shared") or []
+        self.channels = (swarm.get("swarm") or {}).get("channels") or []
         self.private = bool((swarm.get("swarm") or {}).get("private"))
         self.project = swarm.get("project")
         self.max_agents = swarm.get("max_agents") or 8
@@ -1209,7 +1236,8 @@ class PostOffice:
         team = [spec["id"] for spec in swarm["agents"]]
         self._base_agents = list(team)
         self.agents = {spec["id"]: agent_for(spec)(spec, run, db, team) for spec in swarm["agents"]}
-        everyone = {i: {"send": [t for t in team if t != i], "write": []} for i in team}
+        everyone = {i: {"send": [t for t in team if t != i], "write": [],
+                        "channels": list(self.channels), "subscribe": []} for i in team}
         self.grants = swarm["grants"] if "grants" in swarm else everyone  # runs from before policies: everyone
         self.start = swarm.get("start") or team
         for agent in list(self.agents.values()):
@@ -1219,11 +1247,15 @@ class PostOffice:
         self.requests = {}  # message id -> (from, to): answers still owed
         self.budget = swarm.get("budget_tokens") or sum(a.budget for a in self.agents.values())
         self.operator = run / ".operator"  # steering messages dropped by the user or god agent
+        self.board_dir = run / "board"
         self.warned = self.halted = False  # the whole swarm: 80% used / out of budget
         self.changed = asyncio.Event()
         self.turns = set()  # running turn tasks
         if resuming:
             self.restore_state(add_budget=add_budget)
+        if self.channels:
+            for ch in self.channels:
+                self.publish_board(ch)
 
     def restore_state(self, add_budget=0):
         """Restore saved sessions, usage, budgets, and spawned agents from state.json for a resumed run."""
@@ -1296,7 +1328,7 @@ class PostOffice:
     def resume_recap(self, agent):
         """Compact recap of an agent's earlier run from events.db, if native session resume isn't available."""
         rows = self.db.execute(
-            "select type, data from events where agent = ? and type in ('text', 'message', 'steer') order by id desc limit 40",
+            "select type, data from events where agent = ? and type in ('text', 'message', 'steer', 'board_post') order by id desc limit 40",
             (agent.id,)).fetchall()
         if not rows:
             return ""
@@ -1309,6 +1341,8 @@ class PostOffice:
                 lines.append(f"[sent to {d.get('to')}]: {d.get('text', '')[:300]}")
             elif kind == "steer":
                 lines.append(f"[from {d.get('sender', 'user')}]: {d.get('text', '')[:300]}")
+            elif kind == "board_post":
+                lines.append(f"[posted #{d.get('post')} in #{d.get('channel')}]: {d.get('text', '')[:300]}")
         text = "\n".join(lines)
         return text[-4000:] if len(text) > 4000 else text
 
@@ -1322,20 +1356,22 @@ class PostOffice:
         agent.depth = spawn["depth"] if spawn and not agent.parent else agent.depth
 
     def raw(self, policy_names):
-        """config.rights() on the frozen policies: send rules (ids or "*"), write, spawn, network, read."""
-        send, write, read, spawn, network = set(), set(), set(), None, True
+        """config.rights() on the frozen policies: send, write, spawn, network, read, channels, subscribe."""
+        send, write, read, channels, subscribe, spawn, network = set(), set(), set(), set(), set(), None, True
         for name in policy_names or []:
             policy = self.policies.get(name) or {}
             send |= set(policy.get("send") or [])
             write |= set(policy.get("write") or [])
             read |= set(policy.get("read") or []) | set(policy.get("write") or [])
+            subscribe |= set(policy.get("subscribe") or [])
+            channels |= set(policy.get("channels") or []) | set(policy.get("subscribe") or [])
             network = network and policy.get("network") is not False
             if policy.get("spawn"):
                 s = policy["spawn"]
                 spawn = spawn or {"templates": set(), "max": 0, "depth": 0}
                 spawn["templates"] |= set(s["templates"])
                 spawn["max"], spawn["depth"] = max(spawn["max"], s["max"]), max(spawn["depth"], s["depth"])
-        return send, write, spawn, network, read
+        return send, write, spawn, network, read, channels, subscribe
 
     # ---- spawning
 
@@ -1366,12 +1402,16 @@ class PostOffice:
                                  "text": f"spawn_agent({envelope.get('spawn')}, {name}) was refused: {why}", "wake": True})
             return
         # Its rights: what its template's policies say, cut down to what its creator has.
-        send, write, sub, network, read = self.raw(template.get("policies"))
+        send, write, sub, network, read, channels, subscribe = self.raw(template.get("policies"))
         mine = self.grants[parent.id]
+        my_ch = mine.get("channels", [])
+        my_sub = mine.get("subscribe", [])
         can = {"send": [i for i in self.agents if ("*" in send or i in send) and (i in mine["send"] or i == parent.id)],
                "write": [f for f in [*self.shared, PROJECT] if f in write and f in mine["write"]], "spawn": None,
                "network": network and mine.get("network", True),
-               "read": [f for f in self.shared if f in mine.get("read", self.shared) and (f in read or not self.private)]}
+               "read": [f for f in self.shared if f in mine.get("read", self.shared) and (f in read or not self.private)],
+               "channels": [c for c in self.channels if c in my_ch and ("*" in channels or c in channels)],
+               "subscribe": [c for c in self.channels if c in my_sub and ("*" in subscribe or c in subscribe)]}
         if parent.id not in can["send"]:
             can["send"].append(parent.id)  # it can always talk to whoever created it
         depth = min(sub["depth"], parent.depth - 1) if sub else 0
@@ -1420,6 +1460,8 @@ class PostOffice:
             else:
                 if "spawn" in envelope:
                     self.spawn(agent, envelope)
+                elif envelope.get("board_post"):
+                    self.accept_board_post(agent.id, envelope, sender_agent=agent)
                 else:
                     self.accept(agent, envelope)
             path.unlink(missing_ok=True)  # recorded first, then removed
@@ -1513,7 +1555,7 @@ class PostOffice:
         self.deliver(message)
 
     def collect_operator(self):
-        """Read steering messages dropped in runs/<id>/.operator/ by the user or god agent."""
+        """Read steering messages and operator board posts dropped in runs/<id>/.operator/."""
         if not self.operator.is_dir():
             return
         for path in sorted(self.operator.glob("*.json"), key=lambda p: p.stat().st_mtime):
@@ -1522,8 +1564,147 @@ class PostOffice:
             except (OSError, ValueError):
                 log(self.db, None, "steer_rejected", reason="unreadable", file=path.name)
             else:
-                self.accept_steer(envelope)
+                if envelope.get("board_post"):
+                    author = str(envelope.get("from") or "user").strip() or "user"
+                    self.accept_board_post(author, envelope, operator=True)
+                else:
+                    self.accept_steer(envelope)
             path.unlink(missing_ok=True)
+
+    # ---- shared message board
+
+    def publish_board(self, channel):
+        """Write one channel's post log atomically so sandboxed mailbox.py processes can read it."""
+        ch_dir = self.board_dir / channel
+        ch_dir.mkdir(parents=True, exist_ok=True)
+        rows = self.db.execute(
+            "select id, ts, channel, author, thread_id, text, mentions, client_id"
+            " from board_posts where channel = ? order by id",
+            (channel,)).fetchall()
+        posts = [{"id": r[0], "ts": r[1], "channel": r[2], "author": r[3], "thread_id": r[4],
+                  "text": r[5], "mentions": json.loads(r[6]) if r[6] else [], "client_id": r[7]} for r in rows]
+        path = ch_dir / "posts.json"
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(posts))
+        temp.replace(path)
+
+    def accept_board_post(self, author, envelope, sender_agent=None, operator=False):
+        channel = str(envelope.get("channel") or "").strip().lstrip("#")
+        text = str(envelope.get("text") or "")
+        thread_id = envelope.get("thread_id")
+        client_id = str(envelope.get("id") or uuid.uuid4().hex)
+        wake_thread = envelope.get("wake", True) is not False
+
+        reason = (
+            "the swarm is out of budget" if self.halted else
+            "posted after it was stopped" if sender_agent and sender_agent.state == "failed" else
+            "posted after the budget ran out" if sender_agent and sender_agent.exhausted else
+            f"no channel called #{channel}" if channel not in self.channels else
+            f"{author}'s policies don't grant access to #{channel}"
+            if (not operator and channel not in self.grants.get(author, {}).get("channels", [])) else
+            "empty post" if not text.strip() else
+            f"more than {MAX_SENDS} posts/messages in one turn" if sender_agent and sender_agent.sends >= MAX_SENDS else None)
+
+        if not reason and thread_id is not None:
+            parent = self.db.execute(
+                "select id, channel, thread_id from board_posts where id = ?", (thread_id,)).fetchone()
+            if not parent or parent[1] != channel:
+                reason = f"no post [#{thread_id}] in #{channel}"
+            elif parent[2] is not None:
+                thread_id = parent[2]  # flatten replies onto the root thread post
+
+        if not reason and self.db.execute(
+                "select 1 from board_posts where author = ? and client_id = ?", (author, client_id)).fetchone():
+            return  # already recorded
+
+        if reason:
+            log(self.db, author if sender_agent else None, "board_rejected",
+                channel=channel, author=author, client_id=client_id, reason=reason)
+            return
+
+        # Collect @mentions from both explicit list and text
+        valid = set(self.agents) | {"all"}
+        mentions = []
+        for m in envelope.get("mentions") or []:
+            m = str(m or "").strip().lstrip("@")
+            if m in valid and m != author and m not in mentions:
+                mentions.append(m)
+        for m in re.findall(r"(?<![A-Za-z0-9_-])@([a-z0-9][a-z0-9-]*)", text):
+            if m in valid and m != author and m not in mentions:
+                mentions.append(m)
+
+        ts = time.time()
+        cur = self.db.execute(
+            "insert into board_posts (ts, channel, author, thread_id, text, mentions, client_id)"
+            " values (?, ?, ?, ?, ?, ?, ?)",
+            (ts, channel, author, thread_id, text, json.dumps(mentions), client_id))
+        post_id = cur.lastrowid
+        if sender_agent:
+            sender_agent.sends += 1
+        self.publish_board(channel)
+
+        # Decide who to wake: @mentions, thread participants (when wake_thread), and channel subscribers.
+        targets = []
+        def add_target(aid, why):
+            if aid == author or aid not in self.agents:
+                return
+            if channel not in self.grants.get(aid, {}).get("channels", []):
+                return
+            if self.agents[aid].state in ("done", "failed") or self.agents[aid].exhausted:
+                return
+            if aid not in {t[0] for t in targets}:
+                targets.append((aid, why))
+
+        for m in mentions:
+            if m == "all":
+                for aid in self.agents:
+                    add_target(aid, "@all")
+            else:
+                add_target(m, f"@{m}")
+        if thread_id is not None and wake_thread:
+            rows = self.db.execute(
+                "select distinct author from board_posts where id = ? or thread_id = ?",
+                (thread_id, thread_id)).fetchall()
+            for (participant,) in rows:
+                add_target(participant, f"thread [#{thread_id}]")
+        for aid in self.agents:
+            if channel in self.grants.get(aid, {}).get("subscribe", []):
+                add_target(aid, f"subscribed to #{channel}")
+
+        woke_ids = [aid for aid, _ in targets]
+        log(self.db, author if sender_agent else None, "board_post",
+            post=post_id, channel=channel, author=author, thread_id=thread_id,
+            text=text, mentions=mentions, woke=woke_ids, client_id=client_id)
+
+        for aid, why in targets:
+            item = {"id": None, "post": post_id, "from": author, "to": aid, "channel": channel,
+                    "thread_id": thread_id, "text": text, "kind": "board", "why": why,
+                    "expect_reply": False, "in_reply_to": None, "wake": True}
+            self.agents[aid].inbox.append(item)
+            self.changed.set()
+
+    def unread_board_summary(self, agent, shown_posts):
+        """1-line passive digest of unread board posts for an agent waking up."""
+        channels = self.grants.get(agent.id, {}).get("channels") or []
+        if not channels:
+            return None
+        cursor_path = agent.folder / ".board_cursor.json"
+        try:
+            cursor = json.loads(cursor_path.read_text()) if cursor_path.exists() else {}
+        except (OSError, ValueError):
+            cursor = {}
+        parts = []
+        for ch in channels:
+            seen = int(cursor.get(ch) or 0)
+            rows = self.db.execute(
+                "select id from board_posts where channel = ? and id > ? and author != ?",
+                (ch, seen, agent.id)).fetchall()
+            unread = [r[0] for r in rows if r[0] not in shown_posts]
+            if unread:
+                parts.append(f"#{ch} ({len(unread)})")
+        if not parts:
+            return None
+        return "Unread on message board: " + ", ".join(parts) + " — call `board_read(unread_only=true)` to catch up."
 
     def accept_steer(self, envelope):
         to = envelope.get("to")
@@ -1667,6 +1848,10 @@ class PostOffice:
             elif m["kind"] == "steer":
                 lines.append(f"[{m['id']}] from {m['from']} (operator steering message):")
                 lines += [f"│ {line}" for line in m["text"].splitlines()]
+            elif m["kind"] == "board":
+                th = f" in thread [#{m['thread_id']}]" if m.get("thread_id") else ""
+                lines.append(f"[#{m['post']}] #{m['channel']}{th} from {m['from']} ({m['why']}):")
+                lines += [f"│ {line}" for line in m["text"].splitlines()]
             elif m["kind"] == "refused":
                 lines.append(f"· {m['text']}.")
             elif m["kind"] == "receipt":
@@ -1674,6 +1859,10 @@ class PostOffice:
             else:
                 lines.append(f"· your [{m['request']}] to {m['from']} failed: {m['text']}.")
             lines.append("")
+        shown_posts = {m["post"] for m in batch if m["kind"] == "board" and m.get("post")}
+        digest = self.unread_board_summary(agent, shown_posts)
+        if digest:
+            lines += [digest, ""]
         waiting = [f"[{r}] {to}" for r, (asker, to) in self.requests.items() if asker == agent.id]
         if waiting:
             lines += ["Still waiting on replies to: " + ", ".join(waiting), ""]
@@ -1698,7 +1887,9 @@ class PostOffice:
         self.save_state()
         self.publish()
         log(self.db, agent.id, "turn_start", turn=agent.turns,
-            messages=[m["id"] for m in batch if m["id"]], notices=[m["request"] for m in batch if not m["id"]])
+            messages=[m["id"] for m in batch if m["id"]],
+            posts=[m["post"] for m in batch if m.get("post")],
+            notices=[m["request"] for m in batch if not m["id"] and not m.get("post")])
         task = asyncio.create_task(self.turn(agent, text))
         self.turns.add(task)
         task.add_done_callback(self.turns.discard)
@@ -1818,7 +2009,7 @@ class PostOffice:
             self.publish()
             self.changed.clear()
             try:
-                await asyncio.wait_for(self.changed.wait(), 0.5)  # a turn ended, or check outboxes again
+                await asyncio.wait_for(self.changed.wait(), 0.15)  # a turn ended, or check outboxes again
             except TimeoutError:
                 pass
 
@@ -2001,10 +2192,18 @@ def describe(type_, data):
             "  │ " + t for t in data["text"].splitlines())
     if type_ == "steer_rejected":
         return f"\033[31m↳ steer rejected: {data['reason']}\033[0m"
+    if type_ == "board_post":
+        th = f" (re [#{data['thread_id']}])" if data.get("thread_id") else ""
+        woke = f" · wakes {', '.join(data['woke'])}" if data.get("woke") else ""
+        return f"\033[1;34m# [{data['post']}] #{data['channel']}{th} by {data.get('author')}{woke}\033[0m\n" + "\n".join(
+            "  │ " + t for t in data["text"].splitlines())
+    if type_ == "board_rejected":
+        return f"\033[31m# board post rejected (#{data.get('channel')}): {data['reason']}\033[0m"
     if type_ == "completion" and data["how"] != "reply":
         return f"\033[33m· [{data['request']}] {data['how']}: {data['why']}\033[0m"
     if type_ == "turn_start" and data["turn"] > 1:
-        woke = ", ".join(f"[{m}]" for m in data["messages"]) or "a notice"
+        parts = [f"[{m}]" for m in data.get("messages") or []] + [f"[#{p}]" for p in data.get("posts") or []]
+        woke = ", ".join(parts) or "a notice"
         return f"\033[1m⏰ woken by {woke} (turn {data['turn']})\033[0m"
     if type_ == "agent_spawned":
         return (f"\033[1m✚ created {data['child']}\033[0m from template {data['template']} · {data['budget']:,} tokens "
@@ -2242,6 +2441,77 @@ def drop_operator(run, agent, text, sender="user", interrupt=False):
     return client_id
 
 
+def drop_board_post(run, channel, text, thread_id=None, sender="user", mentions=None):
+    """Write one atomic operator board_post envelope into runs/<id>/.operator/. Returns client_id."""
+    client_id = uuid.uuid4().hex
+    envelope = {"id": client_id, "board_post": True, "from": str(sender or "user").strip() or "user",
+                "channel": str(channel).strip().lstrip("#"), "text": str(text),
+                "thread_id": thread_id, "mentions": list(mentions or []), "wake": True}
+    folder = run / ".operator"
+    folder.mkdir(parents=True, exist_ok=True)
+    temp = folder / f".{client_id}.tmp"
+    temp.write_text(json.dumps(envelope))
+    temp.rename(folder / f"{client_id}.json")
+    return client_id
+
+
+def post_board(run_id, channel, text, thread_id=None, sender="user", mentions=None):
+    """Post a message to a running swarm's message-board channel. Returns client_id."""
+    if not run_id or "/" in run_id or run_id.startswith(".") or not (RUNS / run_id).is_dir():
+        raise ValueError(f"no run named {run_id}")
+    if not str(text or "").strip():
+        raise ValueError("post is empty")
+    run = RUNS / run_id
+    channel = str(channel or "").strip().lstrip("#")
+    swarm_meta = json.loads((run / "swarm.json").read_text()) if (run / "swarm.json").exists() else {}
+    channels = (swarm_meta.get("swarm") or {}).get("channels") or []
+    if not channels:
+        raise ValueError(f"{run_id} has no message-board channels")
+    if channel not in channels:
+        raise ValueError(f"no channel #{channel} in {run_id} (channels: {', '.join('#' + c for c in channels)})")
+    resuming = (run / ".resuming").exists()
+    db_path = run / "events.db"
+    if db_path.exists() and not resuming:
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            if run_finished(db):
+                raise ValueError(f"{run_id} has already finished")
+        finally:
+            db.close()
+    return drop_board_post(run, channel, text, thread_id=thread_id, sender=sender, mentions=mentions)
+
+
+def read_board_posts(run_id, channel=None, thread_id=None):
+    """Read message-board posts and channel list for a run (running or finished)."""
+    if not run_id or "/" in run_id or run_id.startswith(".") or not (RUNS / run_id).is_dir():
+        raise ValueError(f"no run named {run_id}")
+    run = RUNS / run_id
+    swarm_meta = json.loads((run / "swarm.json").read_text()) if (run / "swarm.json").exists() else {}
+    channels = (swarm_meta.get("swarm") or {}).get("channels") or []
+    db_path = run / "events.db"
+    posts = []
+    if db_path.exists():
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            exists = db.execute("select 1 from sqlite_master where type='table' and name='board_posts'").fetchone()
+            if exists:
+                q = "select id, ts, channel, author, thread_id, text, mentions from board_posts where 1=1"
+                params = []
+                if channel:
+                    q += " and channel = ?"
+                    params.append(channel.strip().lstrip("#"))
+                if thread_id is not None:
+                    q += " and (id = ? or thread_id = ?)"
+                    params += [thread_id, thread_id]
+                q += " order by id"
+                for r in db.execute(q, params).fetchall():
+                    posts.append({"id": r[0], "ts": r[1], "channel": r[2], "author": r[3],
+                                  "thread_id": r[4], "text": r[5], "mentions": json.loads(r[6]) if r[6] else []})
+        finally:
+            db.close()
+    return {"channels": channels, "posts": posts}
+
+
 def send(run_id, agent, text, sender="user", interrupt=False):
     """Queue a steering message for a running agent. Returns its client_id.
 
@@ -2423,6 +2693,17 @@ def main():
     p.add_argument("--wait", action="store_true", help="wait for reply (single agent) or quiescence (multiple)")
     p.add_argument("--timeout", type=int, default=240, help="seconds to wait with --wait")
     p.add_argument("--json", action="store_true")
+    p = commands.add_parser("post")
+    p.add_argument("id", help="running swarm id")
+    p.add_argument("channel", help="channel name (with or without #)")
+    p.add_argument("text", help="post text, or - to read from stdin")
+    p.add_argument("--thread", type=int, default=None, help="post #id to reply to in a thread")
+    p.add_argument("--from", dest="sender", default="user", help="author label (default: user)")
+    p = commands.add_parser("board")
+    p.add_argument("id", help="run id")
+    p.add_argument("channel", nargs="?", help="optional channel filter")
+    p.add_argument("--thread", type=int, default=None, help="optional thread #id filter")
+    p.add_argument("--json", action="store_true")
     commands.add_parser("ls")
     commands.add_parser("stop").add_argument("id")
     commands.add_parser("up").add_argument("--port", type=int, default=8642)
@@ -2538,6 +2819,28 @@ def main():
         elif not supervisor():
             print("note: no supervisor came up (sandboxed?). Run `neural-swarm up` in a terminal.", file=sys.stderr)
         print(f"wait for it: neural-swarm wait {args.id}", file=sys.stderr)
+    elif args.command == "post":
+        text = sys.stdin.read() if args.text == "-" else args.text
+        try:
+            post_board(args.id, args.channel, text, thread_id=args.thread, sender=args.sender)
+        except ValueError as bad:
+            sys.exit(f"not posted: {bad}")
+        print(f"posted to #{args.channel.lstrip('#')}")
+    elif args.command == "board":
+        try:
+            data = read_board_posts(args.id, channel=args.channel, thread_id=args.thread)
+        except ValueError as bad:
+            sys.exit(str(bad))
+        if args.json:
+            print(json.dumps(data, indent=2))
+        elif not data["channels"]:
+            print("no message-board channels in this run")
+        elif not data["posts"]:
+            print("channels: " + ", ".join(f"#{c}" for c in data["channels"]) + " (no posts yet)")
+        else:
+            for p in data["posts"]:
+                th = f" (re [#{p['thread_id']}])" if p["thread_id"] else ""
+                print(f"[#{p['id']}] #{p['channel']}{th} {p['author']}: {p['text']}")
     elif args.command == "ls":
         ls()
     elif args.command == "stop":

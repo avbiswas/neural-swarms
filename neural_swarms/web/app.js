@@ -21,7 +21,7 @@ const enc = encodeURIComponent;
 let S = fresh(null);
 function fresh(runId) {
   return { runId, source: null, timers: [], swarm: null, agents: {}, order: [], start: null, end: null, final: null,
-           files: [], view: null, dirty: false, msgs: {}, spawns: [], all: [] };  // all: every event, in order
+           files: [], view: null, dirty: false, msgs: {}, posts: [], spawns: [], all: [] };  // all: every event, in order
 }
 
 function agentFor(name) {
@@ -113,6 +113,30 @@ function onEvent(e) {
   }
   if (e.type === "swarm_budget_exhausted") { S.cut = e.ts; return touch(); }
   if (e.type === "swarm_budget_warning") { S.warned = e.ts; return touch(); }
+  if (e.type === "board_post") {
+    if (!S.posts.some((p) => p.id === e.post)) {
+      S.posts.push({ id: e.post, ts: e.ts, channel: e.channel, author: e.author || e.agent || "user",
+                     thread_id: e.thread_id || null, text: e.text, mentions: e.mentions || [], woke: e.woke || [] });
+    }
+    if (e.agent) {
+      const a = agentFor(e.agent);
+      a.events.push(e);
+      a.acts.push({ ts: e.ts, id: e.id, label: `# #${e.channel}: ${plain(e.text)}` });
+      if (S.view?.kind === "agent" && S.view.name === a.name) appendEvent(S.view.ctx, e);
+    }
+    if (S.view?.kind === "board") drawBoard();
+    if (S.view?.kind === "feed" && e.agent) queueFeed(S.view.ctx, e);
+    return touch();
+  }
+  if (e.type === "board_rejected") {
+    if (e.agent) {
+      const a = agentFor(e.agent);
+      a.events.push(e);
+      a.acts.push({ ts: e.ts, id: e.id, label: `✗ #${e.channel} rejected: ${e.reason}` });
+      if (S.view?.kind === "agent" && S.view.name === a.name) appendEvent(S.view.ctx, e);
+    }
+    return touch();
+  }
 
   if (!e.agent) return touch();  // the harness's own notes (prices, ...): nobody's lane
 
@@ -184,7 +208,7 @@ function onEvent(e) {
 function touch() {
   if (S.dirty) return;
   S.dirty = true;
-  setTimeout(() => { S.dirty = false; drawRail(); drawVitals(); if (S.view?.kind === "overview") drawOverview(); }, 150);
+  setTimeout(() => { S.dirty = false; drawRail(); drawVitals(); if (S.view?.kind === "overview") drawOverview(); if (S.view?.kind === "board") drawBoard(); }, 150);
 }
 
 // ------------------------------------------------------------------ routing
@@ -198,6 +222,7 @@ async function route() {
   const rest = parts.slice(2);
   if (rest[0] === "agent" && rest[1]) showAgent(decodeURIComponent(rest[1]), Number(new URLSearchParams(query).get("at")) || null);
   else if (rest[0] === "file" && rest[1]) showFile(decodeURIComponent(rest.slice(1).join("/")));
+  else if (rest[0] === "board") showBoard(rest[1] ? decodeURIComponent(rest[1]) : null);
   else if (rest[0] === "feed") showFeed();
   else showOverview();
 }
@@ -216,6 +241,7 @@ document.addEventListener("keydown", (ev) => {
 function onKey(key) {  // also called for keys pressed inside the feed's screen
   if (key === "Escape") go("");
   if (key === "f") go("/feed");
+  if (key === "b" && (S.swarm?.swarm?.channels || []).length) go("/board");
   if (S.view?.kind === "feed" && key === "l") showLogs(!logsOn);
   if (S.view?.kind === "feed" && key === " ") play(S.view.ctx);
   const n = Number(key.trim() || NaN);
@@ -257,6 +283,7 @@ async function openRun(runId) {
   $("rail-agents").innerHTML = ""; $("rail-files").innerHTML = "";
   $("overview-link").onclick = () => go("");
   $("feed-link").onclick = () => go("/feed");
+  $("board-link").onclick = () => go("/board");
   try { S.swarm = await (await fetch(`/api/runs/${enc(runId)}/file?path=swarm.json`)).json(); } catch { S.swarm = null; }
   (S.swarm?.agents || []).forEach((a) => agentFor(a.id));
   S.source = new EventSource(`/api/runs/${enc(runId)}/events`);
@@ -280,6 +307,7 @@ function drawVitals() {
   const state = runState();
   $("crumbs").innerHTML = `<a href="#/">runs</a><span class="sep">/</span><a class="here" href="#/run/${enc(S.runId)}">${esc(S.runId)}</a>` +
     (S.view?.kind === "feed" ? `<span class="sep">/</span><span class="here">feed</span>` : "") +
+    (S.view?.kind === "board" ? `<span class="sep">/</span><span class="here">board</span>` : "") +
     (S.view?.kind === "agent" ? `<span class="sep">/</span><span class="here">${esc(S.view.name)}</span>` : "") +
     (S.view?.kind === "file" ? `<span class="sep">/</span><span class="here">${esc(S.view.path)}</span>` : "");
   $("vitals").innerHTML = `<span class="state ${state}">${state}</span><span><b>${clock(secs)}</b></span>
@@ -299,8 +327,11 @@ function bar(used, budget, color, w) {
 }
 
 function drawRail() {
+  const channels = S.swarm?.swarm?.channels || [];
   $("overview-link").classList.toggle("on", S.view?.kind === "overview");
   $("feed-link").classList.toggle("on", S.view?.kind === "feed");
+  $("board-link").hidden = !channels.length;
+  $("board-link").classList.toggle("on", S.view?.kind === "board");
   $("rail-agents").innerHTML = S.order.map((n, i) => {
     const a = S.agents[n];
     const on = S.view?.kind === "agent" && S.view.name === n;
@@ -887,7 +918,9 @@ function feedRow(e) {
     case "message_rejected": return ["message", `<span class="bad">✉ → ${to(e.to)} rejected: ${esc(e.reason)}</span>`];
     case "steer": return ["message", `<div class="fd-to">↳ <b>${esc(e.sender || "user")}</b> → ${to(e.agent)} <span>[${e.msg}] · ${esc(e.mode)}</span></div><div class="fd-mail">${esc(e.text)}</div>`];
     case "steer_rejected": return ["message", `<span class="bad">↳ steer rejected: ${esc(e.reason)}</span>`];
-    case "tool_call": return /send_message/.test(e.title || "") ? null : ["activity", `<span class="k ${kindOf(e)}">${KIND_LABEL[kindOf(e)]}</span> ${esc(shortTitle(e.title, e.agent))}`];
+    case "board_post": return ["message", `<div class="fd-to"># <b>#${esc(e.channel)}</b> <span>[#${e.post}]${e.thread_id ? ` · re [#${e.thread_id}]` : ""}${(e.woke || []).length ? ` · wakes ${esc(e.woke.join(", "))}` : ""}</span></div><div class="fd-mail">${esc(e.text)}</div>`];
+    case "board_rejected": return ["message", `<span class="bad"># #${esc(e.channel)} rejected: ${esc(e.reason)}</span>`];
+    case "tool_call": return /send_message|board_post/.test(e.title || "") ? null : ["activity", `<span class="k ${kindOf(e)}">${KIND_LABEL[kindOf(e)]}</span> ${esc(shortTitle(e.title, e.agent))}`];
     case "permission": return ["activity", `⚠ asked permission: ${esc(e.title)} → ${esc(e.decision)}`];
     case "turn_start": return e.turn < 2 ? null : ["activity", `⏰ woken by ${(e.messages || []).map((m) => `[${m}]`).join(", ") || "a notice"}`];
     case "turn_end": return ["activity", "… asleep until a message arrives"];
@@ -1017,6 +1050,8 @@ function appendEvent(ctx, e, replay = false) {
     case "message_rejected": note("error", `✉ rejected (to ${esc(e.to ?? "?")}): ${esc(e.reason)}`); break;
     case "steer": note("msg in steer", `↳ <b>[${e.msg}] from ${esc(e.sender || "user")}</b> · ${esc(e.mode)}<blockquote class="mail">${esc(e.text)}</blockquote>`); break;
     case "steer_rejected": note("error", `↳ steer rejected: ${esc(e.reason)}`); break;
+    case "board_post": note("msg out", `# <b>[#${e.post}] #${esc(e.channel)}</b>${e.thread_id ? ` · re [#${e.thread_id}]` : ""}${(e.woke || []).length ? ` · wakes ${esc(e.woke.join(", "))}` : ""}<blockquote class="mail">${esc(e.text)}</blockquote>`); break;
+    case "board_rejected": note("error", `# #${esc(e.channel)} rejected: ${esc(e.reason)}`); break;
     case "agent_spawned": note("msg out", `✚ <b>created ${esc(e.child)}</b> from template ${esc(e.template)} · ${k(e.budget)} tokens, taken from its own (${k(e.parent_budget)} left)<blockquote class="mail">${esc(e.task)}</blockquote>`); break;
     case "spawn_refused": note("error", `✚ spawn refused (${esc(e.name || "?")}): ${esc(e.reason)}`); break;
     case "budget_warning": note("permission", `⚠ used 80% of its budget (${k(e.tokens)} of ${k(e.budget)} tokens)`); break;
@@ -1036,6 +1071,100 @@ document.addEventListener("scroll", () => {
   const stage = scroller(), btn = $("follow");
   if (btn && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 80) btn.hidden = true;
 }, true);
+
+// ------------------------------------------------------------------ message board
+
+function showBoard(channel) {
+  const channels = S.swarm?.swarm?.channels || [];
+  const active = (channel && channels.includes(channel)) ? channel : (channels[0] || null);
+  S.view = { kind: "board", channel: active, replyTo: null };
+  $("stage").innerHTML = `<div class="page board-page">
+    <div class="board-head"><h1>Message board</h1><div class="board-tabs" id="board-tabs"></div></div>
+    <div class="board-posts" id="board-posts"></div>
+    <form class="steer-bar board-form" id="board-form" hidden>
+      <span class="board-reply-tag" id="board-reply-tag" hidden></span>
+      <input class="steer-input" id="board-input" type="text" placeholder="Post to channel… (use @agent to wake)" autocomplete="off">
+      <button class="steer-send" type="submit">Post</button>
+      <div class="steer-err" id="board-err" hidden></div>
+    </form>
+  </div>`;
+  $("board-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const input = $("board-input"), err = $("board-err"), text = input.value.trim();
+    if (!text || !S.view?.channel) return;
+    err.hidden = true; input.disabled = true;
+    try {
+      const res = await fetch(`/api/runs/${enc(S.runId)}/board`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel: S.view.channel, text, thread_id: S.view.replyTo }),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || "failed to post");
+      input.value = ""; S.view.replyTo = null; drawBoard();
+    } catch (e) {
+      err.textContent = e.message; err.hidden = false;
+    } finally {
+      input.disabled = false; input.focus();
+    }
+  };
+  drawBoard(); drawRail(); drawVitals();
+}
+
+function drawBoard() {
+  if (S.view?.kind !== "board" || !$("board-tabs")) return;
+  const channels = S.swarm?.swarm?.channels || [];
+  if (!channels.length) {
+    $("board-tabs").innerHTML = "";
+    $("board-posts").innerHTML = `<p class="ra-now">This run has no message-board channels.</p>`;
+    $("board-form").hidden = true;
+    return;
+  }
+  if (!channels.includes(S.view.channel)) S.view.channel = channels[0];
+  const ch = S.view.channel;
+  $("board-tabs").innerHTML = channels.map((c) => {
+    const count = S.posts.filter((p) => p.channel === c).length;
+    return `<button type="button" class="board-tab ${c === ch ? "on" : ""}" data-ch="${esc(c)}">#${esc(c)}<span>${count}</span></button>`;
+  }).join("");
+  $("board-tabs").querySelectorAll(".board-tab").forEach((btn) => {
+    btn.onclick = () => { S.view.channel = btn.dataset.ch; S.view.replyTo = null; drawBoard(); };
+  });
+
+  const posts = S.posts.filter((p) => p.channel === ch);
+  const roots = posts.filter((p) => !p.thread_id);
+  const byThread = {};
+  for (const p of posts) if (p.thread_id) (byThread[p.thread_id] ||= []).push(p);
+
+  const renderPost = (p, isReply) => {
+    const col = S.agents[p.author]?.color || "var(--signal)";
+    const when = S.start ? `+${clock(Math.max(0, p.ts - S.start))}` : "";
+    const woke = (p.woke || []).length ? `<span class="bp-woke">woke ${esc(p.woke.join(", "))}</span>` : "";
+    const replyBtn = !isReply && !S.final ? `<button type="button" class="bp-reply" data-re="${p.id}">reply</button>` : "";
+    return `<div class="bp ${isReply ? "bp-child" : ""}">
+      <div class="bp-head"><span class="bp-id">#${p.id}</span><b style="color:${col}">${esc(p.author)}</b>
+        <span class="bp-ts">${when}</span>${woke}${replyBtn}</div>
+      <div class="bp-text md">${markdown(p.text)}</div>
+    </div>`;
+  };
+
+  $("board-posts").innerHTML = roots.length ? roots.map((r) =>
+    `<div class="bp-thread">${renderPost(r, false)}${(byThread[r.id] || []).map((c) => renderPost(c, true)).join("")}</div>`
+  ).join("") : `<p class="ra-now">No posts in #${esc(ch)} yet.</p>`;
+
+  $("board-posts").querySelectorAll(".bp-reply").forEach((btn) => {
+    btn.onclick = () => { S.view.replyTo = Number(btn.dataset.re); drawBoard(); $("board-input").focus(); };
+  });
+
+  $("board-form").hidden = Boolean(S.final);
+  $("board-input").placeholder = S.view.replyTo ? `Reply in thread #${S.view.replyTo}…` : `Post to #${ch}… (use @agent to wake)`;
+  const tag = $("board-reply-tag");
+  if (S.view.replyTo) {
+    tag.hidden = false;
+    tag.innerHTML = `re #${S.view.replyTo} <button type="button" id="board-cancel-re">×</button>`;
+    $("board-cancel-re").onclick = () => { S.view.replyTo = null; drawBoard(); };
+  } else {
+    tag.hidden = true;
+  }
+}
 
 // ------------------------------------------------------------------ one file
 

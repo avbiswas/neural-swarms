@@ -98,6 +98,60 @@ APPROVE_TOOL = {
         "required": ["tool_name", "input"]},
 }
 
+BOARD_POST_DESCRIPTION = """Post a message to a shared message-board channel (or reply inside a thread).
+
+- Regular posts are passive: they save to the channel without waking sleeping teammates ($0 idle cost).
+- To wake specific teammates, mention them with @name in the text or pass `mention: ["name"]` (use "all" sparingly).
+- To reply in a thread, pass `thread_id` (the #number of the parent post). Thread replies wake thread participants unless wake=false.
+- Share findings, failed attempts, bugs, and decisions here so teammates can read them without duplicate work."""
+
+
+def board_post_tool(channels, team, me):
+    others = [t for t in team if t != me]
+    return {
+        "name": "board_post",
+        "description": BOARD_POST_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "enum": channels, "description": "channel name: " + ", ".join(channels)},
+                "text": {"type": "string", "description": f"the post, at most {MAX_BYTES} bytes"},
+                "thread_id": {"type": "integer", "description": "optional post #id to reply to in a thread"},
+                "mention": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "optional list of teammate ids to wake (" + ", ".join([*others, "all"]) + ")",
+                },
+                "wake": {"type": "boolean", "default": True,
+                         "description": "false: don't wake thread participants on a thread reply (explicit mentions still wake)"},
+            },
+            "required": ["channel", "text"],
+        },
+    }
+
+
+BOARD_READ_DESCRIPTION = """Read posts from the shared message board.
+
+- Omit `channel` to see recent/unread posts across all your channels.
+- Pass `unread_only=true` to see only posts you haven't read yet (tracks your read cursor automatically).
+- Pass `thread_id` to read a specific thread (root post + all replies)."""
+
+
+def board_read_tool(channels):
+    return {
+        "name": "board_read",
+        "description": BOARD_READ_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "enum": channels, "description": "channel to read (omit for all)"},
+                "thread_id": {"type": "integer", "description": "read only this thread (#id and its replies)"},
+                "since_id": {"type": "integer", "description": "only posts with id > since_id"},
+                "unread_only": {"type": "boolean", "default": False, "description": "only posts newer than your last read"},
+                "limit": {"type": "integer", "default": 25, "description": "max posts to return per channel (1..100)"},
+            },
+        },
+    }
+
 
 def approve(args, call):
     """May the agent run this tool call? -> Claude Code's answer: allow (input unchanged) or deny."""
@@ -203,6 +257,167 @@ def send(args, call):
     return f"Sent to {to}.{note}", False
 
 
+def read_channel_posts(board_dir, channel):
+    if not board_dir:
+        return []
+    path = board_dir / channel / "posts.json"
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def read_cursor(args):
+    path = args.outbox.parent / ".board_cursor.json"
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cursor(args, cursor):
+    path = args.outbox.parent / ".board_cursor.json"
+    try:
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(cursor))
+        temp.replace(path)
+    except OSError:
+        pass
+
+
+def extract_mentions(text, explicit, team, me):
+    """Collect valid mentioned teammate ids (or 'all') from explicit list and @name in text."""
+    found = []
+    valid = set(team) | {"all"}
+    for m in explicit or []:
+        m = str(m or "").strip().lstrip("@")
+        if m in valid and m != me and m not in found:
+            found.append(m)
+    for m in re.findall(r"(?<![A-Za-z0-9_-])@([a-z0-9][a-z0-9-]*)", text or ""):
+        if m in valid and m != me and m not in found:
+            found.append(m)
+    return found
+
+
+def board_post(args, call):
+    """One board_post call -> one envelope in outbox. Returns (text, is_error)."""
+    channel = str(call.get("channel") or "").strip().lstrip("#")
+    text = str(call.get("text") or "")
+    thread_id = call.get("thread_id")
+    if channel not in args.channels:
+        allowed = ", ".join(f"#{c}" for c in args.channels) or "none"
+        return f"No channel #{channel} you may post to. Yours: {allowed}.", True
+    if not text.strip():
+        return "The post is empty.", True
+    if len(text.encode()) > MAX_BYTES:
+        return f"Too long ({len(text.encode())} bytes, limit {MAX_BYTES}). Write it to a file and post the path.", True
+    if thread_id is not None:
+        if not isinstance(thread_id, int) or isinstance(thread_id, bool) or thread_id < 1:
+            return "thread_id must be a positive post number.", True
+        existing = read_channel_posts(args.board, channel)
+        if existing and not any(p.get("id") == thread_id for p in existing):
+            return f"No post [#{thread_id}] in #{channel}.", True
+    status = read_status(args)
+    team = set(status) | set(args.team) | SPAWNED
+    mentions = extract_mentions(text, call.get("mention"), team, args.me)
+    client_id = uuid.uuid4().hex
+    envelope = {
+        "id": client_id, "board_post": True, "channel": channel, "text": text,
+        "thread_id": thread_id, "mentions": mentions, "wake": call.get("wake", True) is not False,
+    }
+    args.outbox.mkdir(parents=True, exist_ok=True)
+    temp = args.outbox / f".{client_id}.tmp"
+    temp.write_text(json.dumps(envelope))
+    temp.rename(args.outbox / f"{client_id}.json")
+    # Wait briefly so the harness assigns the real post #id if it's ticking fast
+    post_id = None
+    deadline = time.time() + 0.45
+    while time.time() < deadline:
+        for p in reversed(read_channel_posts(args.board, channel)):
+            if p.get("client_id") == client_id:
+                post_id = p.get("id")
+                break
+        if post_id is not None:
+            break
+        time.sleep(0.025)
+    if post_id is not None:
+        cur = read_cursor(args)
+        if post_id > int(cur.get(channel) or 0):
+            cur[channel] = post_id
+            save_cursor(args, cur)
+    tag = f"[#{post_id}] " if post_id is not None else ""
+    extra = []
+    if thread_id is not None:
+        extra.append(f"in thread [#{thread_id}]")
+    if mentions:
+        extra.append("waking " + ", ".join(f"@{m}" for m in mentions))
+    elif thread_id is None:
+        extra.append("passive post, no teammates woken")
+    return f"Posted {tag}to #{channel} ({'; '.join(extra)}).", False
+
+
+def format_post(p):
+    head = f"[#{p['id']}] {p['author']}"
+    if p.get("thread_id"):
+        head += f" (re [#{p['thread_id']}])"
+    if p.get("mentions"):
+        head += " " + " ".join(f"@{m}" for m in p["mentions"])
+    lines = str(p.get("text") or "").splitlines()
+    if len(lines) <= 1:
+        return f"{head}: {lines[0] if lines else ''}"
+    return head + ":\n" + "\n".join(f"  │ {ln}" for ln in lines)
+
+
+def board_read(args, call):
+    """Read posts from one or all allowed channels. Updates per-channel read cursor."""
+    channel = call.get("channel")
+    if channel is not None:
+        channel = str(channel).strip().lstrip("#")
+        if channel not in args.channels:
+            allowed = ", ".join(f"#{c}" for c in args.channels) or "none"
+            return f"No channel #{channel} you may read. Yours: {allowed}.", True
+        channels = [channel]
+    else:
+        channels = list(args.channels)
+    thread_id = call.get("thread_id")
+    since_id = call.get("since_id")
+    unread_only = bool(call.get("unread_only"))
+    try:
+        limit = max(1, min(100, int(call.get("limit") or 25)))
+    except (TypeError, ValueError):
+        limit = 25
+
+    cursor = read_cursor(args)
+    cursor_changed = False
+    sections = []
+    for ch in channels:
+        posts = read_channel_posts(args.board, ch)
+        total = len(posts)
+        if thread_id is not None:
+            posts = [p for p in posts if p.get("id") == thread_id or p.get("thread_id") == thread_id]
+        else:
+            floor = int(since_id) if isinstance(since_id, int) else 0
+            if unread_only:
+                floor = max(floor, int(cursor.get(ch) or 0))
+            if floor:
+                posts = [p for p in posts if int(p.get("id") or 0) > floor]
+        shown = posts[-limit:]
+        if shown:
+            top = max(int(p.get("id") or 0) for p in shown)
+            if top > int(cursor.get(ch) or 0):
+                cursor[ch] = top
+                cursor_changed = True
+            header = f"#{ch} ({len(shown)} of {total} posts" + (f", thread [#{thread_id}]" if thread_id else "") + "):"
+            sections.append(header + "\n" + "\n".join(format_post(p) for p in shown))
+        elif channel is not None or thread_id is None:
+            sections.append(f"#{ch}: no {'unread ' if unread_only else ''}posts ({total} total).")
+    if cursor_changed:
+        save_cursor(args, cursor)
+    return "\n\n".join(sections) if sections else "No posts found.", False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--me", required=True)
@@ -210,6 +425,8 @@ def main():
     parser.add_argument("--team", required=True, type=lambda s: s.split(","))
     parser.add_argument("--status", required=True, type=Path)
     parser.add_argument("--templates", default="", type=lambda s: [t for t in s.split(",") if t])  # may spawn from
+    parser.add_argument("--board", type=Path)  # runs/<id>/board (read-only channel snapshots)
+    parser.add_argument("--channels", default="", type=lambda s: [c for c in s.split(",") if c])  # allowed channels
     # Only for the `claude` CLI: answer its permission questions from these grants.
     parser.add_argument("--roots", type=lambda s: [r for r in s.split(os.pathsep) if r])  # folders it may write
     parser.add_argument("--cwd", default=".")
@@ -227,10 +444,22 @@ def main():
             result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                       "capabilities": {"tools": {}}, "serverInfo": {"name": "swarm", "version": "0.1"}}
         elif method == "tools/list":
-            result = {"tools": [tool(args.team, args.me)] + ([spawn_tool(args.templates)] if args.templates else [])
-                      + ([APPROVE_TOOL] if args.roots is not None else [])}
+            tools = [tool(args.team, args.me)]
+            if args.channels:
+                tools += [board_post_tool(args.channels, args.team, args.me), board_read_tool(args.channels)]
+            if args.templates:
+                tools.append(spawn_tool(args.templates))
+            if args.roots is not None:
+                tools.append(APPROVE_TOOL)
+            result = {"tools": tools}
         elif method == "tools/call" and params.get("name") == "send_message":
             text, failed = send(args, params.get("arguments") or {})
+            result = {"content": [{"type": "text", "text": text}], "isError": failed}
+        elif method == "tools/call" and params.get("name") == "board_post" and args.channels:
+            text, failed = board_post(args, params.get("arguments") or {})
+            result = {"content": [{"type": "text", "text": text}], "isError": failed}
+        elif method == "tools/call" and params.get("name") == "board_read" and args.channels:
+            text, failed = board_read(args, params.get("arguments") or {})
             result = {"content": [{"type": "text", "text": text}], "isError": failed}
         elif method == "tools/call" and params.get("name") == "spawn_agent" and args.templates:
             text, failed = spawn(args, params.get("arguments") or {})

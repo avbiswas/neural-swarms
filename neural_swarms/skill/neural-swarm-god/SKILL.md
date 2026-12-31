@@ -79,6 +79,9 @@ launch it; the harness runs it.
    wakes a **finished** swarm by messaging one or more agents — each resumes its
    prior session and teammates they message wake on demand until quiescent again
    (add `--wait` to get the reply / summary back, `--add-budget N` if it ran out).
+   `neural-swarm post <id> <channel> "<text>"` posts to a running swarm's
+   message board (`--thread N` to reply in a thread; `@agent` wakes them);
+   `neural-swarm board <id> [channel]` prints the board.
    `neural-swarm stop <id>` stops it early if the user asks.
 
 ## The file
@@ -88,11 +91,12 @@ name: short-kebab-name
 goal: "The problem, in the user's words"
 
 policies:                          # optional: named permissions (see "Who talks to whom")
-  lead:   {send: ["*"], write: [story]}
-  writer: {send: [], write: [story]}
+  lead:   {send: ["*"], write: [story], channels: ["*"], subscribe: [bugs]}
+  writer: {send: [], write: [story], channels: [general, bugs]}
 
 swarm:
   shared: [story]                  # optional: folders every agent can read
+  channels: [general, bugs]        # optional: shared message-board channels (Slack-like threads & @mentions)
   start: [editor]                  # optional: who starts at t=0 (default: everyone)
   budget_tokens: 300000            # optional: the whole swarm's limit (default: agents' budgets added up)
   private: false                   # optional: true = agents can't read each other's folders
@@ -158,6 +162,10 @@ once. Use it when one agent should hand out the work: start only that one.
 - `send`: who it may *start* a conversation with (agent ids, or `"*"` for everyone).
 - `write`: which shared folders it may write. Everyone can read every shared
   folder and every teammate's folder; an agent always writes its own folder.
+- `channels`: which `swarm.channels` message-board channels it may read and post to
+  (`"*"` for all). Regular posts are passive ($0 wake cost); `@mention` wakes
+  named teammates and `thread_id` replies wake thread participants.
+- `subscribe`: channels where every new post wakes this agent automatically.
 - `read`: shared folders it may read, when the swarm is private (see below).
 - `network: false`: no internet. Agents have it by default; turn it off when
   an agent must work only from what it's given. Writes stay fenced either way.
@@ -206,6 +214,10 @@ Pick a shape for the problem, and say which one when you show the user:
   work flows one way; start the first.
 - **Peers**: no policies; everyone starts and talks to anyone. Good for small
   teams that need lots of back-and-forth; noisier and costlier.
+- **Message board**: add `swarm.channels: [general, findings, bugs]`. Great for
+  longer-horizon research, debugging, or optimization swarms where workers post
+  traces, failed attempts, and discoveries passively ($0 wake cost) and ping
+  peers with `@mention`, thread replies, or `subscribe: [bugs]`.
 - **Lead that hires**: when how many workers are needed depends on the work
   (one per city, per file, per source), list one agent and describe the worker
   as a *template*; the lead creates them while it runs. See "Templates".

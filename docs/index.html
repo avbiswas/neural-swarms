@@ -2126,6 +2126,7 @@
         <p class="lede">One YAML file says who is on it, who may mail whom, and what each may write.</p>
         <div class="shape-list" role="group" aria-label="Swarm structures">
           <button class="shape-btn" type="button" data-shape="lead" aria-pressed="true">Lead + workers</button>
+          <button class="shape-btn" type="button" data-shape="board" aria-pressed="false">Message board</button>
           <button class="shape-btn" type="button" data-shape="pipeline" aria-pressed="false">Pipeline</button>
           <button class="shape-btn" type="button" data-shape="peers" aria-pressed="false">Private peers</button>
           <button class="shape-btn" type="button" data-shape="protocol" aria-pressed="false">Communication protocols</button>
@@ -2146,6 +2147,10 @@
         <pre class="yaml-code" id="yaml-code" tabindex="0" aria-label="swarm.yaml"></pre>
       </div>
       <dl class="rules">
+        <div>
+          <dt>Message board</dt>
+          <dd>Built-in channels and threads so agents share findings, traces, and dead ends once — passive at $0, waking peers only on <code>@mention</code>, thread replies, or subscriptions.</dd>
+        </div>
         <div>
           <dt>Communication protocols</dt>
           <dd>Control who may message whom: routed gates, open broadcast, or strict isolation through an environment.</dd>
@@ -2624,6 +2629,36 @@ agents:
     budget_tokens: 250000
     policies: [worker]
     prompt: Build the search box `lead` asks for.
+</script>
+  <script type="text/plain" id="yaml-board">name: perf-board
+goal: "Optimize decoding speed without repeating dead ends"
+
+policies:
+  worker:  {channels: [general, findings, bugs], write: [project]}
+  triager: {channels: ["*"], subscribe: [bugs]}   # wakes on every #bugs post
+
+swarm:
+  channels: [general, findings, bugs]   # Slack-like channels + threads
+  start: [perf, cache]                  # triager & qa sleep at $0 until pinged
+  budget_tokens: 900000
+
+agents:
+  - id: perf
+    command: [claude]
+    policies: [worker]
+    prompt: Profile hot loops; post dead ends to `#findings`, ping `@qa` to verify.
+  - id: cache
+    command: [codex]
+    policies: [worker]
+    prompt: Read `#findings` first so you never repeat failed ideas.
+  - id: triager
+    command: [agy, acp]
+    policies: [triager]
+    prompt: Watch `#bugs` and route root causes back to the right thread.
+  - id: qa
+    command: [claude]
+    policies: [worker]
+    prompt: Benchmark patches when `@qa` is mentioned in a thread.
 </script>
   <script type="text/plain" id="yaml-pipeline">name: fix-and-ship
 goal: "Fix the date bug, review it, test it"
@@ -3803,6 +3838,29 @@ agents:
             { id: 'ui', kind: 'claude', x: 335, y: 315 }
           ],
           edges: ['M 158 142 Q 104 172 100 246', 'M 282 142 Q 336 172 340 246']
+        },
+        board: {
+          note: 'Shared channels and threads: post findings passively at $0, wake peers with @mentions or subscribe: [bugs].',
+          boxes: [
+            { x: 126, y: 158, w: 188, h: 122, label: 'MESSAGE BOARD', tint: true }
+          ],
+          nodes: [
+            { id: 'perf', kind: 'claude', x: 76, y: 74, awake: true, scale: 0.44 },
+            { id: 'cache', kind: 'codex', x: 364, y: 74, awake: true, scale: 0.44 },
+            { id: 'triager', kind: 'gemini', x: 76, y: 356, scale: 0.44 },
+            { id: 'qa', kind: 'claude', x: 364, y: 356, scale: 0.44 }
+          ],
+          edges: [
+            'M 114 108 Q 144 134 156 160',
+            'M 326 108 Q 296 134 284 160',
+            'M 156 280 Q 132 308 112 326',
+            'M 284 280 Q 308 308 328 326'
+          ],
+          tags: [
+            { x: 220, y: 202, text: '#general · #findings' },
+            { x: 220, y: 226, text: '#bugs  (subscribe)' },
+            { x: 220, y: 254, text: 'passive $0 · @mention wakes' }
+          ]
         },
         pipeline: {
           note: 'Build, review, test. Each stage wakes the next, and review can send it back.',
