@@ -52,7 +52,7 @@ from . import providers
 from .config import PROJECT, Caps, grants, load, rights, starters, total_budget
 from .home import HEARTBEAT, HOME, LOCK, LOG, REQUESTS, RUNS
 from .permissions import respond
-from .sandbox import ACP, SANDBOXED, adapter_env, auth_method, home as adapter_home, session_settings, write_roots
+from .sandbox import ACP, SANDBOXED, adapter_env, auth_method, home as adapter_home, prepare_hermes_home, session_settings, stop_hermes_gateway, write_roots
 from .sandbox import backend as sandbox_backend
 from .sandbox import codex_sandbox_args
 from .sandbox import usage as adapter_usage
@@ -614,7 +614,9 @@ class Agent:
         kind = self.spec.get("adapter") or adapter_of(self.spec["command"])  # recorded at setup (command[0] may be
         # the sandbox by now); a run frozen before that was recorded has only neural-code's plain command
         self.kind, self.counted = kind, 0.0
-        if kind in (*ACP, "agy"):  # its own home (or TMPDIR) in the run; the model is chosen after session/new
+        if kind == "hermes-acp":
+            prepare_hermes_home(adapter_home(self.run, self.id))
+        if kind in (*ACP, "agy", "hermes-acp"):  # its own home (or TMPDIR) in the run; the model is chosen after session/new
             env = adapter_env(agent_env(), adapter_home(self.run, self.id), kind)
         else:
             env = {**agent_env(keys=kind == "neuralcode"), "MODEL": self.spec["model"]}
@@ -654,7 +656,7 @@ class Agent:
                     "sessionId": resume_session, "cwd": str(self.cwd), "mcpServers": servers})
                 self.session = (loaded or {}).get("sessionId") or resume_session
                 resumed = True
-                if kind in (*ACP, "agy") and isinstance(loaded, dict) and loaded.get("configOptions"):
+                if kind in (*ACP, "agy", "hermes-acp") and isinstance(loaded, dict) and loaded.get("configOptions"):
                     for method, params in session_settings(
                             kind, {"sessionId": self.session, **loaded},
                             self.spec["model"], self.spec.get("effort"), fenced=self.fenced()):
@@ -667,10 +669,14 @@ class Agent:
         if not resumed:
             session = await self.request("session/new", {"cwd": str(self.cwd), "mcpServers": servers})
             self.session = session["sessionId"]
-            if kind in (*ACP, "agy"):  # never run some other model than the one asked for
+            if kind in (*ACP, "agy", "hermes-acp"):  # never run some other model than the one asked for
                 for method, params in session_settings(kind, session, self.spec["model"], self.spec.get("effort"),
                                                        fenced=self.fenced()):
                     await self.request(method, params)
+        if kind == "hermes-acp" and resumed:
+            # Hermes reports session-cumulative counters on PromptResponse.usage; a resumed session
+            # already includes its prior turns, so don't add self._prior_usage on top.
+            self._prior_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
         return resumed
 
     def fenced(self):
@@ -683,13 +689,37 @@ class Agent:
             "sessionId": self.session, "prompt": [{"type": "text", "text": text}]})
         self.flush()
         if isinstance(result, dict) and result.get("usage") and self._turn_usage is None:
-            self._record_turn_usage(result["usage"], used=None)
+            if self.kind == "hermes-acp":
+                self._record_hermes_usage(result["usage"])
+            else:
+                self._record_turn_usage(result["usage"], used=None)
         if self._turn_usage:
             for key in self._prior_usage:
                 self._prior_usage[key] += self._turn_usage[key]
             self._turn_usage = None
         self.count_tokens(every=0)  # the turn's last call is in the logs now
         return result
+
+    def _record_hermes_usage(self, usage):
+        """Record Hermes ACP's session-cumulative PromptResponse.usage without double-counting."""
+        inp = usage.get("inputTokens") or 0
+        cached = usage.get("cachedReadTokens") or 0
+        write_c = usage.get("cachedWriteTokens") or 0
+        out = usage.get("outputTokens") or 0
+        total = usage.get("totalTokens") or 0
+        # Hermes v1.1+ sends inputTokens excluding cachedReadTokens (totalTokens == inp + cached + out);
+        # if a provider sends inputTokens already including cached (totalTokens == inp + out), don't double-count.
+        prompt = inp if (total and cached and total == inp + out) else inp + cached + write_c
+        session = {
+            "prompt_tokens": self._prior_usage["prompt_tokens"] + prompt,
+            "completion_tokens": self._prior_usage["completion_tokens"] + out,
+            "cached_tokens": self._prior_usage["cached_tokens"] + cached,
+        }
+        self.tokens = session["prompt_tokens"] + session["completion_tokens"]
+        self.usage = session
+        self.cost = cost(session, self.price) if self.price else self.cost
+        log(self.db, self.id, "usage", used=None, session=session, cost=round(self.cost, 6))
+        self.on_tokens()
 
     def _record_turn_usage(self, turn_usage, used):
         """Record per-turn usage (such as agy's turnUsage), summing over completed turns."""
@@ -731,6 +761,8 @@ class Agent:
                 self.proc.kill()
         if getattr(self, "stderr", None):
             self.stderr.close()
+        if getattr(self, "kind", None) == "hermes-acp":
+            stop_hermes_gateway(adapter_home(self.run, self.id))
 
     def send(self, message):
         self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
@@ -988,6 +1020,8 @@ class ClaudeAgent(Agent):
             self.proc.kill()
         if getattr(self, "stderr", None):
             self.stderr.close()
+        if getattr(self, "kind", None) == "hermes-acp":
+            stop_hermes_gateway(adapter_home(self.run, self.id))
 
 
 class CodexAgent(ClaudeAgent):
@@ -1079,9 +1113,105 @@ class CodexAgent(ClaudeAgent):
         self.on_tokens()
 
 
+class HermesAgent(ClaudeAgent):
+    """The `hermes` CLI itself, on your own Hermes config and logins: one `hermes chat --format stream-json`
+    per turn.
+
+    Each agent gets its own isolated HERMES_HOME inside the run (reusing the user's installed
+    runtime, plugins and credentials) with only the swarm's MCP servers written to its config.yaml,
+    and runs inside our OS sandbox (fenced to its write grants). The first turn starts a session;
+    later turns `--resume` it. Stream-json `result.tokens` is session-cumulative."""
+
+    async def open(self, resume_session=None):
+        await super().open(resume_session=resume_session)
+        self.kind, self.session = "hermes", resume_session
+        if resume_session:
+            self._prior_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+        prepare_hermes_home(adapter_home(self.run, self.id), mcp_servers=json.loads(self.mcp)["mcpServers"])
+        return bool(resume_session)
+
+    async def prompt(self, text):
+        model = self.spec["model"]
+        model_args = (["--provider", *model.split(":", 1)[:1], "-m", model.split(":", 1)[1]]
+                      if ":" in model else ["-m", model])
+        args = ["chat", "--query-file", "-", "--format", "stream-json", "--yolo", "--source", "tool", *model_args]
+        if self.spec.get("effort"):
+            args += ["--reasoning", self.spec["effort"]]
+        if self.session:
+            args += ["--resume", self.session]
+        env = adapter_env(agent_env(), adapter_home(self.run, self.id), "hermes")
+        self.proc = await asyncio.create_subprocess_exec(
+            *self.spec["command"], *args, cwd=self.cwd, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, limit=16 * 1024 * 1024)
+        self.proc.stdin.write(text.encode())
+        await self.proc.stdin.drain()
+        self.proc.stdin.close()
+        result, saw_text = None, False
+        async for raw in self.proc.stdout:
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            kind = event.get("type")
+            if kind == "text":
+                saw_text = True
+                self.line += event.get("text") or ""
+                *done, self.line = self.line.split("\n")
+                for line in done:
+                    log(self.db, self.id, "text", text=line)
+            elif kind == "tool_use":
+                self.flush()
+                log(self.db, self.id, "tool_call", call=event.get("tool_call_id"), title=event.get("name"),
+                    kind=None, input=event.get("input"))
+            elif kind == "tool_result":
+                self.flush()
+                log(self.db, self.id, "tool_result", call=event.get("tool_call_id"),
+                    status="failed" if event.get("is_error") else "completed",
+                    output=str(event.get("output") or "")[:2000])
+            elif kind == "result":
+                result = event
+                if not saw_text and event.get("text"):
+                    for line in str(event["text"]).splitlines():
+                        log(self.db, self.id, "text", text=line)
+                if event.get("session_id"):
+                    self.session = event["session_id"]
+                self.count_turn(event.get("tokens") or {})
+        await self.proc.wait()
+        self.flush()
+        if result is None:
+            raise RuntimeError(f"hermes exited ({self.proc.returncode}) without finishing the turn")
+        if result.get("exit_code") or result.get("error"):
+            raise RuntimeError(result.get("error") or f"hermes failed (exit {result.get('exit_code')})")
+        return {"stopReason": "end_turn"}
+
+    def steer(self, text):
+        return False  # one subprocess per turn with stdin closed after the query
+
+    def count_turn(self, tokens):
+        """Record stream-json's session-cumulative `tokens` ({input, output, total, cache_read})."""
+        if not isinstance(tokens, dict) or not any(tokens.get(k) for k in ("input", "output", "total")):
+            return
+        inp = int(tokens.get("input") or 0)
+        out = int(tokens.get("output") or 0)
+        cached = int(tokens.get("cache_read") or 0)
+        session = {
+            "prompt_tokens": self._prior_usage["prompt_tokens"] + inp,
+            "completion_tokens": self._prior_usage["completion_tokens"] + out,
+            "cached_tokens": self._prior_usage["cached_tokens"] + cached,
+        }
+        self.usage = session
+        self.tokens = session["prompt_tokens"] + session["completion_tokens"]
+        log(self.db, self.id, "usage", used=None, session=dict(session), cost=0.0)
+        self.on_tokens()
+
+    async def close(self):
+        await super().close()
+        stop_hermes_gateway(adapter_home(self.run, self.id))
+
+
 def agent_for(spec):
-    """The class that drives an agent: the `claude` or `codex` CLI, or an ACP agent."""
-    return {"claude": ClaudeAgent, "codex": CodexAgent}.get(spec.get("adapter"), Agent)
+    """The class that drives an agent: the `claude`, `codex` or `hermes` CLI, or an ACP agent."""
+    return {"claude": ClaudeAgent, "codex": CodexAgent, "hermes": HermesAgent}.get(spec.get("adapter"), Agent)
 
 
 MAX_STATE = 256 * 1024  # characters of JSON an environment may show at a time
@@ -1855,7 +1985,7 @@ class PostOffice:
         """Stop an agent for budget. What it sent before still goes; anything after is refused."""
         self.collect(agent)
         agent.exhausted, agent.cut = True, why
-        if agent.state == "busy" and getattr(agent, "session", None):
+        if agent.state == "busy" and (getattr(agent, "session", None) or getattr(agent, "proc", None)):
             agent.cancel()
             proc = getattr(agent, "proc", None)
             if proc:

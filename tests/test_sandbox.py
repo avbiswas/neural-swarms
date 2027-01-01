@@ -629,7 +629,7 @@ def commands(value):
 
 
 def test_default_and_overridden_commands():
-    assert commands(None) == ["neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex", "agy"]
+    assert commands(None) == ["neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex", "agy", "hermes", "hermes-acp"]
     assert commands(" neuralcode , codex-acp,,") == ["neuralcode", "codex-acp"]
     assert commands("neuralcode") == ["neuralcode"]
 

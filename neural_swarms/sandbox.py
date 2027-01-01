@@ -20,13 +20,15 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from .config import PROJECT
 
-ADAPTERS = ("neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex", "agy")
-SANDBOXED = ("claude-agent-acp", "codex-acp", "claude", "codex", "agy")  # the ones this module wraps
+ADAPTERS = ("neuralcode", "claude-agent-acp", "codex-acp", "claude", "codex", "agy", "hermes", "hermes-acp")
+SANDBOXED = ("claude-agent-acp", "codex-acp", "claude", "codex", "agy", "hermes", "hermes-acp")  # the ones this module wraps
 ACP = ("claude-agent-acp", "codex-acp")  # the ACP adapters: a home of their own in the run
+HERMES = ("hermes", "hermes-acp")  # isolated HERMES_HOME overlay per agent, reusing the user's install & logins
 
 # The `claude` CLI runs on your own login, so it writes where your Claude Code does: its folder,
 # its settings file (saved through temp files next to it) and its log cache.
@@ -50,11 +52,294 @@ NETWORK_SERVICES = r"""(allow network*)
 
 def adapter(command):
     """Which adapter a configured command is: the program's name, if it is one we know.
-    On Windows the installed program is claude.cmd or codex.exe: the extension doesn't count."""
+    On Windows the installed program is claude.cmd or codex.exe: the extension doesn't count.
+    `[hermes, acp]` is routed to `hermes-acp`, while plain `[hermes]` uses the CLI driver."""
     name = Path(command[0]).name if command else ""
     if name.lower().endswith((".exe", ".cmd", ".bat", ".ps1")):
         name = name.rsplit(".", 1)[0]
+    if name == "hermes" and len(command) > 1 and command[1] == "acp":
+        return "hermes-acp"
     return name if name in ADAPTERS else None
+
+
+def hermes_user_home():
+    """Where the user's Hermes install, plugins and credentials live (matches Hermes's own default)."""
+    if os.environ.get("HERMES_HOME"):
+        return Path(os.environ["HERMES_HOME"]).expanduser()
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA", "").strip()
+        return (Path(local) if local else Path.home() / "AppData" / "Local") / "hermes"
+    return Path.home() / ".hermes"
+
+
+def _rt_marker(home_dir):
+    """Supervisor-owned marker recording the atomic mkdtemp runtime dir for *home_dir* (lives in
+    `<run>/settings/`, hidden from and unwritable by the agent)."""
+    home_dir = Path(home_dir).resolve()
+    if home_dir.parent.name == "homes":
+        return home_dir.parent.parent / "settings" / f"{home_dir.name}.hermes-rt"
+    return home_dir.with_name(f".{home_dir.name}.hermes-rt")
+
+
+def _needs_short_socket_dir(home_dir):
+    return sys.platform != "win32" and len(str(Path(home_dir) / ".hermes" / "gateway.sock").encode("utf-8")) > 95
+
+
+def hermes_runtime_dir(home_dir, *, create=False):
+    """Return the supervisor-allocated 0o700 runtime dir for Hermes' Unix control socket when
+    `<home_dir>/.hermes/gateway.sock` would exceed POSIX's ~100-byte sun_path limit. Allocated
+    atomically with `mkdtemp` and recorded in a supervisor-owned marker file (never a predictable
+    path under shared `/tmp`)."""
+    if not _needs_short_socket_dir(home_dir):
+        return None
+    marker = _rt_marker(home_dir)
+    if marker.is_file() and not marker.is_symlink():
+        recorded = Path(marker.read_text().strip())
+        if recorded.is_dir() and not recorded.is_symlink():
+            try:
+                if recorded.stat().st_uid == os.getuid():
+                    return recorded
+            except OSError:
+                pass
+    if not create:
+        return None
+    base = Path("/tmp").resolve() if Path("/tmp").exists() else Path(tempfile.gettempdir()).resolve()
+    rt = Path(tempfile.mkdtemp(prefix="ns-h-", dir=str(base)))
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    tmp = marker.with_name(f".{marker.name}.{os.getpid()}.tmp")
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+        out.write(str(rt))
+    tmp.replace(marker)
+    return rt
+
+
+def hermes_also(home_dir):
+    """Extra writable paths a sandboxed Hermes agent needs: ONLY `installs/<key>/locks` and
+    `installs/<key>/leases` (keeping installed environments, plugins, and `~/.hermes` itself
+    read-only), plus the atomic short socket dir when sun_path needs one."""
+    src = hermes_user_home()
+    paths = []
+    installs = src / "installs"
+    if installs.is_dir():
+        for entry in sorted(installs.iterdir()):
+            if entry.is_dir() and not entry.is_symlink():
+                for sub in ("locks", "leases"):
+                    target = entry / sub
+                    if target.is_dir() and not target.is_symlink():
+                        paths.append(target)
+    rt = hermes_runtime_dir(home_dir)
+    if rt is not None:
+        paths.append(rt)
+    return paths
+
+
+def _link_or_copy(target: Path, link: Path):
+    """Symlink *target* at *link*; on Windows without symlink privileges, fall back to a directory
+    junction (verified, no shell metacharacters) or copy for small cache files."""
+    if link.exists() or link.is_symlink():
+        return
+    try:
+        os.symlink(target, link, target_is_directory=target.is_dir())
+        return
+    except OSError as exc:
+        if sys.platform == "win32" and target.is_dir():
+            if any(ch in str(target) + str(link) for ch in '&|<>^%"\r\n'):
+                raise RuntimeError(f"cannot create Windows junction for path with shell metacharacters: {target}") from exc
+            done = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                  capture_output=True, text=True, check=False)
+            if done.returncode != 0 or not link.exists():
+                raise RuntimeError(f"failed to link Hermes dir {target}: {done.stderr.strip() or done.stdout.strip()}") from exc
+            return
+        if target.is_file():
+            shutil.copy2(target, link)
+            return
+        raise
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """True if *path* is a symlink or (on Windows) a directory junction / reparse point."""
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction and isjunction(path))
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o600):
+    """Write *path* atomically without following symlinks or Windows junctions at *path* or its parent."""
+    if _is_link_or_junction(path.parent) or _is_link_or_junction(path):
+        raise RuntimeError(f"refusing to write through link: {path}")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    if _is_link_or_junction(tmp):
+        raise RuntimeError(f"refusing to replace linked temp file: {tmp}")
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as out:
+        out.write(text)
+    os.replace(tmp, path)
+
+
+def prepare_hermes_home(home_dir, mcp_servers=None):
+    """Prepare a per-agent isolated HERMES_HOME under `<home_dir>/.hermes` so each agent runs its
+    own sandboxed gateway and private state.db, while reusing the user's installed runtime, plugins
+    and credentials. Always strips personal `mcp_servers` from the copied config.yaml (replacing
+    with `mcp_servers or {}`), refuses links/junctions on supervisor-written paths, and never
+    symlinks `hermes-agent` (so Hermes never rewrites host launchers)."""
+    import yaml
+
+    home_dir = Path(home_dir)
+    for part in (home_dir, home_dir.parent):
+        if _is_link_or_junction(part):
+            raise RuntimeError(f"refusing to use linked agent home: {part}")
+    hhome = home_dir / ".hermes"
+    if _is_link_or_junction(hhome):
+        raise RuntimeError(f"refusing to use linked HERMES_HOME: {hhome}")
+    hhome.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        os.chmod(hhome, 0o700)
+    src = hermes_user_home()
+    if src.is_dir():
+        for dname in ("tools", "installs", "plugins", "cache", "bin", "skills",
+                      "models_dev_cache.json", "provider_models_cache.json"):
+            target = src / dname
+            if target.exists():
+                _link_or_copy(target, hhome / dname)
+        for fname in (".env", "auth.json", "config.yaml"):
+            source, dest = src / fname, hhome / fname
+            if source.is_file() and not dest.exists() and not _is_link_or_junction(dest):
+                shutil.copy2(source, dest)
+        creds = src / "credentials"
+        if creds.is_dir() and not (hhome / "credentials").exists() and not _is_link_or_junction(hhome / "credentials"):
+            shutil.copytree(creds, hhome / "credentials")
+    # Always rewrite mcp_servers: CLI gets the swarm/world servers; ACP gets {} so personal MCP
+    # servers never leak alongside session/new's mcpServers.
+    cfg_path = hhome / "config.yaml"
+    if _is_link_or_junction(cfg_path):
+        raise RuntimeError(f"refusing to write linked Hermes config: {cfg_path}")
+    cfg = (yaml.safe_load(cfg_path.read_text()) if cfg_path.is_file() else None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg["mcp_servers"] = mcp_servers or {}
+    _atomic_write_text(cfg_path, yaml.safe_dump(cfg, sort_keys=False))
+    hermes_runtime_dir(home_dir, create=True)
+    return hhome
+
+
+def _hermes_gateway_socket(hhome: Path, rt: Path | None) -> Path | None:
+    """Locate this agent's gateway control socket, refusing any path outside *hhome* or *rt*."""
+    direct = hhome / "gateway.sock"
+    if direct.exists() and not direct.is_symlink():
+        return direct
+    pointer = hhome / "gateway.sock.path"
+    if pointer.is_file() and not pointer.is_symlink():
+        try:
+            candidate = Path(pointer.read_text().strip())
+        except OSError:
+            return None
+        allowed = [hhome.resolve()] + ([rt.resolve()] if rt is not None else [])
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if candidate.exists() and not candidate.is_symlink() and any(resolved.is_relative_to(root) for root in allowed):
+            return candidate
+    return None
+
+
+def _socket_peer_pid(conn) -> int | None:
+    """Kernel-authenticated peer PID on a connected AF_UNIX socket (macOS LOCAL_PEERPID / Linux SO_PEERCRED)."""
+    import socket
+    import struct
+
+    try:
+        if sys.platform == "darwin":
+            return struct.unpack("i", conn.getsockopt(0, 2, 4))[0]  # SOL_LOCAL=0, LOCAL_PEERPID=2
+        if sys.platform.startswith("linux"):
+            return struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, getattr(socket, "SO_PEERCRED", 17), 12))[0]
+    except OSError:
+        return None
+    return None
+
+
+def _verified_hermes_gateway_pid(hhome: Path, rt: Path | None) -> int | None:
+    """Query the gateway control socket's `identify` verb, require the kernel-authenticated socket
+    peer PID to match the reported PID, and cross-check the live process command so cleanup can
+    never be tricked into signaling an unrelated Hermes gateway or arbitrary PID."""
+    import json
+    import socket
+
+    sock_path = _hermes_gateway_socket(hhome, rt)
+    if sock_path is None or sys.platform == "win32":
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(2.0)
+            conn.connect(str(sock_path))
+            peer_pid = _socket_peer_pid(conn)
+            conn.sendall(b'{"protocol": 1, "verb": "identify"}\n')
+            chunks = []
+            while True:
+                data = conn.recv(4096)
+                if not data or b"\n" in data:
+                    chunks.append(data)
+                    break
+                chunks.append(data)
+        resp = json.loads(b"".join(chunks).splitlines()[0].decode("utf-8"))
+    except (OSError, ValueError, IndexError):
+        return None
+    if not isinstance(resp, dict) or resp.get("ok") is not True:
+        return None
+    info = resp.get("result") or {}
+    pid = info.get("pid")
+    reported_home = info.get("hermes_home")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or not isinstance(reported_home, str):
+        return None
+    if peer_pid is not None and peer_pid != pid:
+        return None
+    try:
+        if Path(reported_home).resolve() != hhome.resolve():
+            return None
+    except OSError:
+        return None
+    try:
+        cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                             capture_output=True, text=True, timeout=5).stdout.lower()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return pid if ("hermes" in cmd and "gateway" in cmd) else None
+
+
+def stop_hermes_gateway(home_dir):
+    """Stop the private sessions-only Hermes gateway started inside this agent's HERMES_HOME.
+    Authenticates the gateway via its kernel-verified AF_UNIX control socket (`identify` + peer PID)
+    before signaling SIGTERM and waiting for exit — never trusts agent-writable PID files and never
+    spawns an unsandboxed `hermes` subprocess that could touch host launchers."""
+    import signal
+    import time
+
+    hhome = Path(home_dir) / ".hermes"
+    rt = hermes_runtime_dir(home_dir)
+    exited = True
+    if hhome.is_dir() and not _is_link_or_junction(hhome):
+        pid = _verified_hermes_gateway_pid(hhome, rt)
+        if pid is not None:
+            exited = False
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                exited = True
+            if not exited:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(pid, 0)
+                    except OSError:
+                        exited = True
+                        break
+                    time.sleep(0.1)
+    if exited and rt is not None and rt.is_dir() and not _is_link_or_junction(rt):
+        for child in rt.iterdir():
+            if child.name.startswith("hermes-gw-") and not _is_link_or_junction(child):
+                shutil.rmtree(child, ignore_errors=True)
 
 
 def write_roots(run, agent_id, write, project=None):
@@ -230,6 +515,12 @@ def environment(home_dir, name):
     The `claude` CLI keeps your home (your login is there) and only gets its scratch moved."""
     if name in ("codex", "agy"):
         return {"TMPDIR": str(home_dir / "tmp")}
+    if name in HERMES:
+        env = {"TMPDIR": str(home_dir / "tmp"), "HERMES_HOME": str(home_dir / ".hermes")}
+        rt = hermes_runtime_dir(home_dir)
+        if rt is not None:
+            env["XDG_RUNTIME_DIR"] = str(rt)
+        return env
     if name == "claude":
         return {"TMPDIR": str(home_dir / "tmp"), "CLAUDE_CODE_TMPDIR": str(home_dir / "tmp"),
                 "DISABLE_AUTOUPDATER": "1"}
@@ -296,7 +587,9 @@ def wrap(command, name, run, agent_id, write, project=None, hide=(), readable=()
         # widened to the agent's write roots. The key it logs in with stays in memory, not in an
         # auth.json in the run.
         (Path(env["CODEX_HOME"]) / "config.toml").write_text(codex_config(roots, fenced=bool(kind)))
-    also = {"claude": CLAUDE_PATHS, "codex": CODEX_PATHS, "agy": AGY_PATHS}.get(name, ())
+    if name in HERMES:
+        prepare_hermes_home(home_dir)
+    also = hermes_also(home_dir) if name in HERMES else {"claude": CLAUDE_PATHS, "codex": CODEX_PATHS, "agy": AGY_PATHS}.get(name, ())
     if kind == "seatbelt":
         files = CLAUDE_FILES if name == "claude" else None
         return ["sandbox-exec", "-p", profile(roots, home_dir, hide, readable, also, files), *command]
@@ -328,11 +621,15 @@ def session_settings(name, session, model, effort=None, fenced=True):
     past it, which the harness answers from the grants. The adapter's options are the truth: a value it
     doesn't offer is an error here, not a silent default."""
     options = {o.get("category"): o for o in session.get("configOptions") or []}
+    if name == "hermes-acp":  # ids are "provider:model"; a bare model name works when unique
+        model = resolve_hermes_model(options.get("model"), model)
     wanted = [("model", model, "model")] + ([("thought_level", effort, "effort")] if effort else [])
     if name in ("claude-agent-acp", "agy"):
         wanted.append(("mode", "default", "permission mode"))
     if name == "codex-acp":
         wanted.append(("mode", "agent-full-access" if fenced else "agent", "mode"))
+    if name == "hermes-acp":  # `ask`: edits go through the harness's permission check, answered from grants
+        wanted.append(("mode", "ask", "permission mode"))
     calls = []
     for category, value, what in wanted:
         option = options.get(category)
@@ -340,10 +637,29 @@ def session_settings(name, session, model, effort=None, fenced=True):
             raise RuntimeError(f"{name} offers no {what} setting, so '{value}' can't be used")
         offered = [o.get("value") for o in option.get("options", [])]
         if value not in offered:
-            raise RuntimeError(f"{name} has no {what} '{value}' (it offers: {', '.join(map(str, offered))})")
+            matches = ([v for v in offered if isinstance(v, str) and v.split(":", 1)[-1] == value]
+                       if name == "hermes-acp" and category == "model" else [])
+            if matches:
+                shown = ", ".join(matches[:10]) + (f", ... ({len(matches)} matches)" if len(matches) > 10 else "")
+                raise RuntimeError(f"{name} model '{value}' is ambiguous (matches: {shown})")
+            shown = ", ".join(map(str, offered)) if len(offered) <= 20 else (
+                ", ".join(map(str, offered[:10])) + f", ... ({len(offered)} offered)")
+            raise RuntimeError(f"{name} has no {what} '{value}' (it offers: {shown})")
         calls.append(("session/set_config_option",
                       {"sessionId": session["sessionId"], "configId": option["id"], "value": value}))
     return calls
+
+
+def resolve_hermes_model(option, model):
+    """Hermes' model ids are `provider:model`. Accept the exact id, or a bare model name when it
+    names exactly one offered value."""
+    if not option:
+        return model
+    offered = [o.get("value") for o in option.get("options", [])]
+    if model in offered:
+        return model
+    bare = [v for v in offered if isinstance(v, str) and v.split(":", 1)[-1] == model]
+    return bare[0] if len(bare) == 1 else model
 
 
 def usage(name, home_dir):

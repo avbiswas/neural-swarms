@@ -35,7 +35,7 @@ uv tool install neural-swarms   # or git+https://github.com/avbiswas/neural-swar
 neural-swarm init               # installs the skill and auto-configures logged-in CLIs
 ```
 
-`neural-swarm init` installs the `neural-swarm-god` skill and automatically configures any local CLIs you're already logged into (`claude`, `codex`, `agy`). Run `neural-swarm providers` only if you want to add an API-key provider or another login.
+`neural-swarm init` installs the `neural-swarm-god` skill and automatically configures any local CLIs you're already logged into (`claude`, `codex`, `agy`, `hermes`, `hermes-acp`). Run `neural-swarm providers` only if you want to add an API-key provider or another login.
 
 It runs on macOS, Linux and Windows. On Linux, also install bubblewrap (`sudo apt install bubblewrap`), so Claude Code and Codex agents run in a sandbox; see [Supported agents](#supported-agents).
 
@@ -198,12 +198,14 @@ Without one (Windows, Linux without bubblewrap, or a container that won't let it
 | Claude Code over ACP | `[claude-agent-acp]` | `ANTHROPIC_API_KEY` |
 | Codex over ACP | `[codex-acp]` | `OPENAI_API_KEY` |
 | Antigravity (`agy`) over ACP | `[agy, acp]` | your Google login |
+| Hermes Agent (CLI) | `[hermes]` | your Hermes config (`hermes setup`) |
+| Hermes Agent over ACP | `[hermes-acp]` (or `[hermes, acp]`) | your Hermes config (`hermes-acp --setup`) |
 
 Set up the ones you want before you launch:
 
 ```bash
 neural-swarm providers                    # what's configured, and pick some to set up
-neural-swarm providers add claude codex   # or name them: claude, codex, claude-acp, codex-acp, agy
+neural-swarm providers add claude codex   # or name them: claude, codex, claude-acp, codex-acp, agy, hermes, hermes-acp
 neural-swarm providers remove codex       # forget one, and its key
 ```
 
@@ -217,10 +219,12 @@ For the CLIs this checks that you're logged in, and starts the login if you aren
 npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp
 ```
 
+**Hermes Agent** runs either through its CLI (`[hermes]`, one `hermes chat --format stream-json` per turn with `--resume`) or over ACP (`[hermes-acp]` / `[hermes, acp]`). Each Hermes agent gets its own isolated `HERMES_HOME` inside the run (reusing your installed runtime, plugins and credentials from `~/.hermes`, while keeping its gateway, session state and `state.db` private and fenced to its sandbox). `model` can be a `provider:model` id (e.g. `google-ai-ultra:gemini-4-neon`) or a bare model name (`gemini-4-neon`).
+
 Things to know:
 
 - The sandbox only lets them write where their policies allow, plus their own home or login folder (`~/.claude`, `~/.codex`). With no OS sandbox, the harness's permission check holds Claude Code to the same folders, and Codex runs in its own sandbox, opened to those folders.
-- `network: false` is best effort. Agents need the network to reach their model, so the sandbox leaves it open. For Claude Code the harness refuses fetches and commands that look like network use. For Codex nothing is refused.
+- `network: false` is best effort. Agents need the network to reach their model, so the sandbox leaves it open. For Claude Code and Hermes ACP the harness refuses fetches and commands that look like network use. For Codex and Hermes CLI nothing is refused.
 - In a `private` swarm, use the ACP versions. The CLIs keep every session in your one login folder, where agents of the same kind could read each other's.
 
 A swarm file can only start programs on the harness's allowlist. To allow a different ACP agent, set `NEURAL_SWARMS_COMMANDS` to the full comma-separated list. The harness doesn't sandbox agents it doesn't know, so only add ones you trust.

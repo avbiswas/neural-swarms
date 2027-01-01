@@ -21,6 +21,30 @@ PATH_FIELDS = ("path", "Path", "file_path", "filePath", "filename", "notebook_pa
 COMMAND_FIELDS = ("command", "cmd", "script", "shell_command", "CommandLine")
 EDITS = ("edit", "delete", "move")
 CONTENT_FIELDS = ("content", "new_string", "old_string", "new_source", "edits", "changes", "patch")
+V4A_IGNORE = re.compile(r"^\*\*\*\s*(?:Begin\s+Patch|End\s+Patch|End\s+of\s+File)\s*$")
+V4A_SINGLE = re.compile(r"^\*\*\*\s*(?:(?:Add|Update|Delete)\s+File|Move\s+to):\s*(.+?)\s*$")
+V4A_MOVE = re.compile(r"^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+?)\s*$")
+
+
+def _v4a_patch_paths(patch_text):
+    """Extract every target path from a V4A patch; returns [None] (fail-closed) on any unknown
+    `***` header or empty target list."""
+    if not isinstance(patch_text, str):
+        return [None]
+    paths = []
+    for raw_line in patch_text.splitlines():
+        line = raw_line.removesuffix("\r")
+        if not line.startswith("***"):
+            continue
+        if V4A_IGNORE.match(line):
+            continue
+        if m := V4A_MOVE.match(line):
+            paths.extend([m.group(1), m.group(2)])
+        elif m := V4A_SINGLE.match(line):
+            paths.append(m.group(1))
+        else:
+            return [None]  # unrecognized or malformed V4A directive: fail closed
+    return paths if paths else [None]
 
 # The harness's own tools. ACP calls them kind "other"; Claude titles them mcp__swarm__send_message.
 SWARM_TOOL = re.compile(r"^(?:tool:\s*)?(?:mcp__swarm__|swarm[./:]\s*)?(send_message|spawn_agent|board_post|board_read)$", re.I)
@@ -88,13 +112,15 @@ def kind_of(call):
     raw = call.get("rawInput")
     if not isinstance(raw, dict) or not raw:
         return None
-    if any(f in raw for f in COMMAND_FIELDS):
+    args = raw.get("arguments") if isinstance(raw.get("arguments"), dict) else {}  # Hermes: {"tool": ..., "arguments": {...}}
+    merged = {**raw, **{k: v for k, v in args.items() if k not in raw}} if args else raw
+    if any(f in merged for f in COMMAND_FIELDS):
         return "execute"
-    if "url" in raw or "query" in raw:
+    if "url" in merged or "query" in merged:
         return "fetch"
-    if any(f in raw for f in CONTENT_FIELDS):
+    if any(f in merged for f in CONTENT_FIELDS):
         return "edit"
-    if "pattern" in raw:
+    if "pattern" in raw:  # top-level only: never auto-allow an unknown nested tool just for taking `pattern`
         return "search"
     if set(raw) <= {"file_path", "offset", "limit"}:
         return "read"
@@ -107,10 +133,20 @@ def paths_of(call):
     for location in call.get("locations") or []:
         found.append(location.get("path") if isinstance(location, dict) else None)
     raw = call.get("rawInput")
+    has_patch = False
     if isinstance(raw, dict):
-        found += [raw[f] for f in PATH_FIELDS if f in raw]
-        if isinstance(raw.get("changes"), dict):  # a patch: one entry per file
-            found += list(raw["changes"])
+        for source in (raw, raw.get("arguments") if isinstance(raw.get("arguments"), dict) else {}):
+            found += [source[f] for f in PATH_FIELDS if f in source]
+            if isinstance(source.get("changes"), dict):  # a patch: one entry per file
+                found += list(source["changes"])
+            if "patch" in source:
+                has_patch = True
+                found += _v4a_patch_paths(source.get("patch"))
+    for item in call.get("content") or []:
+        if isinstance(item, dict) and item.get("type") == "diff" and "path" in item:
+            # Skip Hermes' comma-joined fallback display path when authoritative V4A patch targets were parsed.
+            if not (has_patch and isinstance(item.get("path"), str) and ", " in item["path"]):
+                found.append(item.get("path"))
     return found
 
 
@@ -140,12 +176,13 @@ def command_of(call):
     raw = call.get("rawInput")
     if not isinstance(raw, dict):
         return None
-    for field in COMMAND_FIELDS:
-        value = raw.get(field)
-        if isinstance(value, list) and all(isinstance(v, str) for v in value) and value:
-            return shlex.join(value) + " " + " ".join(value)  # the joined form and the raw words
-        if isinstance(value, str) and value.strip():
-            return value
+    for source in (raw, raw.get("arguments") if isinstance(raw.get("arguments"), dict) else {}):
+        for field in COMMAND_FIELDS:
+            value = source.get(field)
+            if isinstance(value, list) and all(isinstance(v, str) for v in value) and value:
+                return shlex.join(value) + " " + " ".join(value)  # the joined form and the raw words
+            if isinstance(value, str) and value.strip():
+                return value
     return None
 
 

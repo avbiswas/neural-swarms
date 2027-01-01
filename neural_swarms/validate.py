@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from . import providers
 from .config import PROJECT, Caps, SwarmConfig, grants, load, rights, starters, total_budget
 from .home import COMMANDS
-from .sandbox import SANDBOXED, adapter, check_platform, warning
+from .sandbox import SANDBOXED, adapter, backend as sandbox_backend, check_platform, missing as sandbox_missing, mode as sandbox_mode, warning
 
 
 def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> list[str]:
@@ -59,12 +59,18 @@ def validate(config: SwarmConfig, caps: Caps, base: Path | None = Path(".")) -> 
                 problems.append(f"environment {config.environment.name}: no file {where}")
     problems += check_renderer(config, base)
     for agent in [*config.agents, *config.templates]:
-        if Path(agent.command[0]).name not in COMMANDS:
+        cmd_name = Path(agent.command[0]).name
+        if cmd_name.lower().endswith((".exe", ".cmd", ".bat", ".ps1")):
+            cmd_name = cmd_name.rsplit(".", 1)[0]
+        if cmd_name not in COMMANDS:
             problems.append(f"{agent.id}: command '{agent.command[0]}' isn't allowed (allowed: {', '.join(COMMANDS)})")
         elif not shutil.which(agent.command[0]):
             problems.append(f"{agent.id}: command '{agent.command[0]}' is not installed")
         elif adapter(agent.command) in SANDBOXED and check_platform():
             problems.append(f"{agent.id}: {check_platform()}")
+        elif adapter(agent.command) == "hermes" and not sandbox_backend() and sandbox_mode() != "off":
+            problems.append(f"{agent.id}: hermes CLI runs with --yolo and needs an OS sandbox ({sandbox_missing()}); "
+                            "use [hermes-acp] on platforms without one, or set NEURAL_SWARMS_SANDBOX=off")
         if agent.effort and adapter(agent.command) not in (*SANDBOXED, "neuralcode"):
             problems.append(f"{agent.id}: effort is only for neural-code, Claude Code and Codex agents")
         if agent.temperature is not None and adapter(agent.command) != "neuralcode":

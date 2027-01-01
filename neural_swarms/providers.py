@@ -22,7 +22,7 @@ import subprocess
 import sys
 
 from .home import HOME
-from .sandbox import SANDBOXED, adapter, check_platform
+from .sandbox import HERMES, SANDBOXED, adapter, check_platform, hermes_user_home
 
 FILE = HOME / "providers.json"
 
@@ -45,6 +45,12 @@ PROVIDERS = {
     "agy": {"program": "agy", "command": "[agy, acp]",
             "status": ["agy", "login", "--status"], "login": ["agy", "login"],
             "install": "https://antigravity.google"},
+    "hermes": {"program": "hermes", "command": "[hermes]",
+               "status": ["hermes", "acp", "--check"], "login": ["hermes", "setup"],
+               "install": "https://hermes-agent.nousresearch.com/docs"},
+    "hermes-acp": {"program": "hermes-acp", "command": "[hermes-acp]",
+                   "status": ["hermes-acp", "--check"], "login": ["hermes-acp", "--setup"],
+                   "install": "https://hermes-agent.nousresearch.com/docs"},
 }
 BY_PROGRAM = {p["program"]: name for name, p in PROVIDERS.items()}
 
@@ -107,6 +113,12 @@ def unavailable(name):
 
 def logged_in(name):
     """Does the CLI have a login of its own? Asked without any API keys, as its agents run."""
+    if name in HERMES:
+        # `--check` only verifies ACP imports; also require an existing Hermes config/auth file so
+        # a fresh unconfigured install isn't marked ready before `hermes setup` / `hermes-acp --setup`.
+        hhome = hermes_user_home()
+        if not any((hhome / f).exists() for f in (".env", "auth.json", "config.yaml", "credentials")):
+            return False
     env = {k: v for k, v in os.environ.items()
            if k not in ("CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME")
            and (not k.startswith("CLAUDE_CODE_") or k == "CLAUDE_CODE_OAUTH_TOKEN")}  # the token is a login
