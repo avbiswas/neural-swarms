@@ -1,6 +1,6 @@
 [project]
 name = "neural-swarms"
-version = "0.2.0"
+version = "0.3.0"
 description = "A minimal harness that gives birth to swarms of coding agents"
 readme = "README.md"
 license = "MIT"
