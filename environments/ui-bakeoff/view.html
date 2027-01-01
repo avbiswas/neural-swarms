@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Worktree UI Bake-Off</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--ink, #0b0d10);
+    color: var(--text, #d8dee9);
+    font-family: var(--sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  }
+  .stage {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    padding: clamp(12px, 2vh, 22px) clamp(14px, 2vw, 28px);
+    gap: clamp(10px, 1.8vh, 18px);
+  }
+  header {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    min-height: 54px;
+  }
+  .before-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 10px 4px 4px;
+    border: 1px solid var(--line, #232832);
+    border-radius: 8px;
+    background: var(--panel, #12161c);
+    flex: none;
+  }
+  #before-img {
+    width: 38px;
+    height: 48px;
+    object-fit: cover;
+    border-radius: 4px;
+    display: block;
+    background: #222;
+  }
+  .before-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .before-meta span {
+    font: 600 11px var(--mono, ui-monospace, monospace);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted, #8892a2);
+  }
+  .before-meta b {
+    font: 600 13px var(--sans, sans-serif);
+    color: var(--paper, #f4f7fb);
+  }
+  .headline {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .headline h1 {
+    margin: 0;
+    font: 700 clamp(18px, 2.5vw, 30px)/1.12 var(--sans, sans-serif);
+    color: var(--paper, #f4f7fb);
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .headline .sub {
+    font: 500 clamp(11px, 1.1vw, 14px)/1.3 var(--mono, ui-monospace, monospace);
+    color: var(--muted, #8892a2);
+  }
+  .headline .sub code {
+    color: var(--signal, #ff8c38);
+    font-family: inherit;
+  }
+  #clock {
+    margin-left: auto;
+    font: 600 clamp(14px, 1.5vw, 20px) var(--mono, ui-monospace, monospace);
+    color: var(--paper, #f4f7fb);
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--line, #232832);
+    background: var(--panel, #12161c);
+    white-space: nowrap;
+  }
+  #grid {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: clamp(10px, 1.6vw, 22px);
+  }
+  .col {
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: 12px;
+    border: 1px solid var(--line, #232832);
+    background: var(--panel, #12161c);
+    cursor: pointer;
+    text-align: left;
+    color: inherit;
+    font: inherit;
+    transition: border-color .18s;
+  }
+  .col:hover { border-color: var(--muted, #6f7c91); }
+  .col.on { border-color: var(--c); box-shadow: 0 0 0 1px var(--c) inset; }
+  .col-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    background: var(--c);
+    flex: none;
+  }
+  .name {
+    font: 700 clamp(16px, 1.7vw, 24px)/1 var(--sans, sans-serif);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--paper, #f4f7fb);
+  }
+  .pill {
+    margin-left: auto;
+    font: 600 11px/1 var(--mono, ui-monospace, monospace);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 5px 8px;
+    border-radius: 999px;
+    background: var(--raise, #1b212b);
+    color: var(--muted, #98a2b3);
+  }
+  .pill.editing { color: var(--warn, #f5b942); }
+  .pill.previewing { color: var(--signal, #ff8c38); }
+  .pill.done { color: var(--ok, #4ade80); }
+  .frame {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #07090c;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid #1d222c;
+  }
+  .frame img {
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: 100%;
+    aspect-ratio: 4 / 5;
+    object-fit: contain;
+    display: block;
+  }
+  .live .frame img.fresh {
+    animation: reveal .32s ease-out;
+  }
+  @keyframes reveal {
+    from { opacity: 0.55; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .note {
+    flex: none;
+    height: 18px;
+    font: 500 12px/18px var(--sans, sans-serif);
+    color: var(--muted, #8c96a8);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .diffs {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 6px;
+    border-top: 1px solid var(--line, #232832);
+    font: 500 clamp(11px, 1vw, 13px)/1.35 var(--mono, ui-monospace, monospace);
+  }
+  .diff-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .live .diff-row.flash {
+    background: color-mix(in srgb, var(--c) 18%, transparent);
+  }
+  .diff-file {
+    color: var(--text, #d8dee9);
+    flex: 1;
+  }
+  .diff-add { color: var(--ok, #4ade80); min-width: 44px; text-align: right; }
+  .diff-del { color: var(--bad, #f87171); min-width: 40px; text-align: right; }
+  .diff-zero { color: var(--faint, #4b5563); }
+</style>
+</head>
+<body>
+<div class="stage">
+  <header>
+    <div class="before-wrap">
+      <img id="before-img" alt="Original starter app">
+      <div class="before-meta">
+        <span>Before</span>
+        <b>original</b>
+      </div>
+    </div>
+    <div class="headline">
+      <h1>3 agents · same 3 files · 0 branches</h1>
+      <div class="sub"><code>worktrees: true</code> · detached HEAD per agent · live worktree diffs</div>
+    </div>
+    <div id="clock">0:00</div>
+  </header>
+  <div id="grid"></div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const FILES = ["index.html", "style.css", "app.js"];
+const cards = new Map();
+let started = false, selected = null, over = false, filesList = FILES;
+
+function ensureCard(id) {
+  if (cards.has(id)) return cards.get(id);
+  const el = document.createElement("button");
+  el.type = "button";
+  el.className = "col";
+  const color = (swarm.agent(id) && swarm.agent(id).color) || "#ff8c38";
+  el.style.setProperty("--c", color);
+  el.innerHTML = `
+    <div class="col-head">
+      <i class="dot"></i>
+      <span class="name">${swarm.esc(id)}</span>
+      <span class="pill">waiting</span>
+    </div>
+    <div class="frame"><img alt="${swarm.esc(id)} preview"></div>
+    <div class="note">isolated git worktree</div>
+    <div class="diffs">${filesList.map((f) => `
+      <div class="diff-row" data-file="${swarm.esc(f)}">
+        <span class="diff-file">${swarm.esc(f)}</span>
+        <span class="diff-add diff-zero">+0</span>
+        <span class="diff-del diff-zero">-0</span>
+      </div>`).join("")}
+    </div>`;
+  el.onclick = () => {
+    selected = selected === id ? null : id;
+    swarm.select(selected);
+    draw(false);
+  };
+  $("grid").appendChild(el);
+  const entry = {
+    el,
+    pill: el.querySelector(".pill"),
+    img: el.querySelector("img"),
+    note: el.querySelector(".note"),
+    rows: new Map([...el.querySelectorAll(".diff-row")].map((r) => [r.dataset.file, r])),
+    shot: "",
+    status: "waiting",
+    noteText: "isolated git worktree",
+    files: Object.fromEntries(filesList.map((f) => [f, [0, 0]])),
+    dirtyShot: false,
+    changedFiles: new Set(),
+  };
+  cards.set(id, entry);
+  return entry;
+}
+
+function applyState(s) {
+  if (!s || typeof s !== "object") return;
+  if (s.kind === "open") {
+    started = true;
+    if (Array.isArray(s.files) && s.files.length) filesList = s.files;
+    if (s.original) $("before-img").src = s.original;
+    (s.agents || []).forEach((id) => {
+      const c = ensureCard(id);
+      if (!c.shot && s.original) c.shot = s.original;
+    });
+    return;
+  }
+  if (s.kind === "snap" && s.agent) {
+    const c = ensureCard(s.agent);
+    if (s.shot && s.shot !== c.shot) {
+      c.shot = s.shot;
+      c.dirtyShot = true;
+    }
+    if (s.status) c.status = s.status;
+    if (s.note) c.noteText = s.note;
+    if (s.files) {
+      for (const f of filesList) {
+        const prev = c.files[f] || [0, 0];
+        const next = s.files[f] || [0, 0];
+        if (prev[0] !== next[0] || prev[1] !== next[1]) {
+          c.changedFiles.add(f);
+        }
+        c.files[f] = next;
+      }
+    }
+  }
+}
+
+function draw(live) {
+  document.body.classList.toggle("live", Boolean(live));
+  $("clock").textContent = over ? "done · press w for diffs" : swarm.clock(swarm.now);
+  for (const [id, c] of cards) {
+    c.el.className = `col ${selected === id ? "on" : ""}`;
+    c.pill.className = `pill ${c.status}`;
+    c.pill.textContent = c.status;
+    c.note.textContent = c.noteText;
+    if (c.shot && c.img.src !== c.shot) {
+      c.img.src = c.shot;
+      if (live && c.dirtyShot) {
+        c.img.classList.remove("fresh");
+        void c.img.offsetWidth;
+        c.img.classList.add("fresh");
+      }
+    }
+    c.dirtyShot = false;
+    for (const f of filesList) {
+      const row = c.rows.get(f);
+      if (!row) continue;
+      const [add, del] = c.files[f] || [0, 0];
+      const addEl = row.querySelector(".diff-add");
+      const delEl = row.querySelector(".diff-del");
+      addEl.textContent = `+${add}`;
+      delEl.textContent = `-${del}`;
+      addEl.className = `diff-add ${add ? "" : "diff-zero"}`;
+      delEl.className = `diff-del ${del ? "" : "diff-zero"}`;
+      if (live && c.changedFiles.has(f)) {
+        row.classList.add("flash");
+        setTimeout(() => row.classList.remove("flash"), 650);
+      }
+    }
+    c.changedFiles.clear();
+  }
+}
+
+swarm.on({
+  start(run) {
+    (run.agents || []).forEach((a) => ensureCard(a.id));
+  },
+  state(s) { applyState(s); },
+  event(e) { if (e.type === "run_done") over = true; },
+  draw,
+});
+</script>
+</body>
+</html>

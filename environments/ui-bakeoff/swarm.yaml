@@ -1,0 +1,116 @@
+# Opus vs Astra vs Neon: same ugly music player, same 3 files, 3 isolated git worktrees.
+#   python3 environments/ui-bakeoff/init_demo.py
+#   neural-swarm launch environments/ui-bakeoff/swarm.yaml --project runs/worktree-player
+#   (then open the Feed `f` and Worktrees `w` tabs in http://localhost:8642)
+name: ui-bakeoff
+goal: "Opus, Astra and Neon redesign the same 3-file music player in parallel using isolated git worktrees"
+
+environment:
+  name: stage
+  command: [python3, server.py]
+
+renderer_file: view.html
+
+policies:
+  designer:
+    send: []
+    write: [project]
+
+swarm:
+  worktrees: true
+  private: true
+  budget_tokens: 1800000
+
+agents:
+  - id: opus
+    command: [claude]
+    model: claude-opus-5-6
+    effort: medium
+    budget_tokens: 600000
+    max_turns: 12
+    turn_minutes: 10
+    policies: [designer]
+    prompt: |
+      Redesign this offline music player in your project worktree.
+      Edit all three files in place (`index.html`, `style.css`, `app.js`). Leave edits uncommitted.
+      No new files, dependencies, external fonts, or network requests.
+
+      Choose one bold visual direction that is immediately recognizable even at 120px wide.
+      Make the artwork, typography, scrubber, and transport controls unmistakable.
+      Avoid purple gradients, generic dark glassmorphism, and boilerplate Spotify clones.
+
+      Hard requirements:
+      - Fit exactly 720x900 CSS pixels with zero page scrolling.
+      - Preserve all four tracks, queue selection, seeking, prev, play/pause, next, and like.
+      - Keep these exact hooks: `#play`, `#next`, `#prev`, `#like`, `#seek`, `#title`, `#artist`, `#queue`, and `body[data-playing]`.
+      - Within 250ms of clicking `#play`, show a vivid visual transformation (motion/visualizer/state) that stays visible while playing.
+      - Clicking `#next` must visibly transform the artwork and color mood for each track.
+
+      Workflow:
+      1. Inspect the 3 files in your worktree.
+      2. Build your complete redesign across `index.html`, `style.css`, and `app.js`.
+      3. Call `preview` (from the `stage` environment) with a short 5-word note describing your direction.
+         Look carefully at both returned screenshots (paused + playing) and fix any layout, overflow, or contrast issues.
+      4. Call `preview` one final time to confirm your polished version, then stop.
+
+  - id: astra
+    command: [codex]
+    model: gpt-6.3-astra
+    effort: medium
+    budget_tokens: 600000
+    max_turns: 12
+    turn_minutes: 10
+    policies: [designer]
+    prompt: |
+      Redesign this offline music player in your project worktree.
+      Edit all three files in place (`index.html`, `style.css`, `app.js`). Leave edits uncommitted.
+      No new files, dependencies, external fonts, or network requests.
+
+      Choose one bold visual direction that is immediately recognizable even at 120px wide.
+      Make the artwork, typography, scrubber, and transport controls unmistakable.
+      Avoid purple gradients, generic dark glassmorphism, and boilerplate Spotify clones.
+
+      Hard requirements:
+      - Fit exactly 720x900 CSS pixels with zero page scrolling.
+      - Preserve all four tracks, queue selection, seeking, prev, play/pause, next, and like.
+      - Keep these exact hooks: `#play`, `#next`, `#prev`, `#like`, `#seek`, `#title`, `#artist`, `#queue`, and `body[data-playing]`.
+      - Within 250ms of clicking `#play`, show a vivid visual transformation (motion/visualizer/state) that stays visible while playing.
+      - Clicking `#next` must visibly transform the artwork and color mood for each track.
+
+      Workflow:
+      1. Inspect the 3 files in your worktree.
+      2. Build your complete redesign across `index.html`, `style.css`, and `app.js`.
+      3. Call `preview` (from the `stage` environment) with a short 5-word note describing your direction.
+         Look carefully at both returned screenshots (paused + playing) and fix any layout, overflow, or contrast issues.
+      4. Call `preview` one final time to confirm your polished version, then stop.
+
+  - id: neon
+    command: [agy, acp]
+    model: gemini-4-neon
+    effort: medium
+    budget_tokens: 600000
+    max_turns: 12
+    turn_minutes: 10
+    policies: [designer]
+    prompt: |
+      Redesign this offline music player in your project worktree.
+      Edit all three files in place (`index.html`, `style.css`, `app.js`). Leave edits uncommitted.
+      No new files, dependencies, external fonts, or network requests.
+
+      Choose one bold visual direction that is immediately recognizable even at 120px wide.
+      Make the artwork, typography, scrubber, and transport controls unmistakable.
+      Avoid purple gradients, generic dark glassmorphism, and boilerplate Spotify clones.
+
+      Hard requirements:
+      - Fit exactly 720x900 CSS pixels with zero page scrolling.
+      - Preserve all four tracks, queue selection, seeking, prev, play/pause, next, and like.
+      - Keep these exact hooks: `#play`, `#next`, `#prev`, `#like`, `#seek`, `#title`, `#artist`, `#queue`, and `body[data-playing]`.
+      - Within 250ms of clicking `#play`, show a vivid visual transformation (motion/visualizer/state) that stays visible while playing.
+      - Clicking `#next` must visibly transform the artwork and color mood for each track.
+
+      Workflow:
+      1. Inspect the 3 files in your worktree.
+      2. Build your complete redesign across `index.html`, `style.css`, and `app.js`.
+      3. Call `preview` (from the `stage` environment) with a short 5-word note describing your direction.
+         Look carefully at both returned screenshots (paused + playing) and fix any layout, overflow, or contrast issues.
+      4. Call `preview` one final time to confirm your polished version, then stop.

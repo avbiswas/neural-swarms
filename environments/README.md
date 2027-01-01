@@ -51,5 +51,6 @@ serve("hello", TOOLS, call)
 | [`tiny-adder/`](tiny-adder/) | the same challenge with the architecture open: teams bring their own tokenizer and transformer. The arena checks the code, scores it in a sandbox and runs the clock; a reviewer agent reads the best entries | `submit`, `leaderboard`, `read_entry`, `rule` |
 | [`mural/`](mural/) | Astra, Opus and Neon paint the same topic, a panel and a colour each, and see their own work after every few strokes. No judge: you pick | `look`, `paint`, `undo`, `finish` |
 | [`comic/`](comic/) | Astra, Opus and Neon write and draw one four-panel comic: pitches, a vote, a script, then every panel drawn by all three | `look`, `pitch`, `react`, `script`, `design`, `draw`, `erase`, `place`, `line`, `note`, `done` |
+| [`ui-bakeoff/`](ui-bakeoff/) | Opus, Astra and Neon redesign the exact same 3-file offline music player in parallel using isolated git worktrees (`worktrees: true`), with live Playwright previews and a localhost Capture Studio | `preview` |
 
 Each swarm file says at the top how to launch it.
